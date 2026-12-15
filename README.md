@@ -164,6 +164,37 @@ range-azimuth heatmaps, so those panels plot detections rather than
 intensity. Object class labels (car / person / ...) are not available: the
 radar does not classify, and size alone is not a reliable stand-in.
 
+### Controls
+
+- **Top card** — the number of objects shown and their lateral / longitudinal
+  extent, plus toggles: **GHOSTS** (show or hide them), **STEADY** and
+  **MOVING** (static / moving objects), **CLOSEST ONLY**, **FCWS** and **MOIS**
+  views, and **MAX OBJECTS** (closest N, capped at 24 — the firmware's
+  `MAX_TRACKED_OBJ`). "Objects" are radar tracks; points are raw detections.
+- **Ghosts** — a point is a ghost if any enabled rule applies: no radar track
+  within a radius, or seen in fewer than N of the last M frames. Both rules and
+  their numbers are set in **SETTINGS**. Ghosts are drawn hollow when shown.
+- **FCWS view** — the forward corridor (default ±1.75 m, 0.5–80 m, as in the
+  v2 firmware), the L1/L2/L3 bands and the `0x510`/`0x590` objects.
+  **MOIS view** — the near-field moving-off zone and objects in it. Its
+  default size is a placeholder; set it to the vehicle's MOIS specification.
+  These are visualizer views only: the firmware has no command to switch its
+  functions.
+- **SETTINGS** — ghost rules, zone sizes and zone colours. Choices are kept
+  between runs.
+- **SET EGO / SEND SPEED** — sends that speed to the radar as CCVS every
+  100 ms (`--can-source`, `--can-channel` pick the adapter; default Kvaser
+  channel 0). Stops when the window closes.
+- **Objects card** — per object, closest first: X (longitudinal), Y (lateral),
+  relative velocity in X and Y, TTC (range / closing speed, shown only while
+  closing) and the zone it is in.
+- **RECORD** — saves every frame shown to `recordings/session_*.jsonl`.
+  Replay one without the radar:
+
+```bash
+python Orion_Radar_Visualizer_v1.4.py --play recordings/session_20261215_113357.jsonl
+```
+
 ### Checking where an object really shows up
 
 To find out whether an object at a known distance is reported where it is,

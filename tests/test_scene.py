@@ -50,8 +50,9 @@ def test_scene_reads_ego_speed_and_its_source():
                                            "T_Vx": 0.0, "T_Vy": -2.0}]},
     })
     assert scene.ego_known and scene.ego_source == "CCVS"
-    assert scene.counts() == {"moving_points": 0, "static_points": 1,
-                              "moving_tracks": 1, "static_tracks": 0}
+    counts = scene.counts()
+    assert (counts["moving_points"], counts["static_points"],
+            counts["moving_tracks"], counts["static_tracks"]) == (0, 1, 1, 0)
 
 
 def test_scene_without_ego_speed_assumes_a_stationary_radar_and_says_so():
@@ -137,3 +138,156 @@ def test_range_check_separates_the_object_from_the_bench(tmp_path):
     assert points["found_at_truth_rate"] == 0.0
     assert len(points["new_cells"]) == 1               # the wall cancels out
     assert points["new_cells"][0]["range_m"] == pytest.approx(9.25)
+
+
+# ------------------------------------------------- ghosts, filters, objects
+
+from scene_model import MAX_TRACKED_OBJ, SceneConfig, time_to_collision
+from session_recorder import SessionRecorder, read_session
+
+
+def frame(points=(), tracks=()):
+    return {"Point_cloud": {"Detect_Points": [
+                {"D_X": lat, "D_Y": rng, "Doppler": 0.0} for lat, rng in points]},
+            "Tracked_obj": {"Track_Objects": [
+                {"T_X": lat, "T_Y": rng, "T_Vx": 0.0, "T_Vy": vy, "T_ID": tid}
+                for tid, lat, rng, vy in tracks]}}
+
+
+def test_untracked_point_is_a_ghost_and_tracked_one_is_not():
+    config = SceneConfig(ghost_short_lived=False)
+    scene = SceneModel(config=config)
+    scene.update(frame(points=[(0.0, 10.0), (5.0, 30.0)], tracks=[(1, 0.2, 10.3, 0.0)]))
+    near_track, alone = scene.points
+    assert not near_track["ghost"]
+    assert alone["ghost"] and alone["ghost_reasons"] == ["untracked"]
+
+
+def test_short_lived_rule_needs_the_point_in_enough_recent_frames():
+    config = SceneConfig(ghost_untracked=False, ghost_min_frames=3, ghost_window=5)
+    scene = SceneModel(config=config)
+    for _ in range(3):
+        scene.update(frame(points=[(0.0, 20.0)]))
+    scene.update(frame(points=[(0.0, 20.0), (8.0, 40.0)]))   # 40 m one is new
+    steady, flicker = scene.points
+    assert not steady["ghost"]
+    assert flicker["ghost"] and flicker["ghost_reasons"] == ["short-lived"]
+
+
+def test_hiding_ghosts_hides_them_and_both_rules_can_be_switched_off():
+    config = SceneConfig(show_ghosts=False, ghost_short_lived=False)
+    scene = SceneModel(config=config)
+    scene.update(frame(points=[(5.0, 30.0)]))
+    assert scene.points[0]["ghost"] and not scene.points[0]["visible"]
+
+    config.ghost_untracked = False
+    scene.set_config(config)
+    assert not scene.points[0]["ghost"] and scene.points[0]["visible"]
+
+
+def test_objects_are_closest_first_limited_and_filtered():
+    tracks = [(i, 0.0, 5.0 + 3 * i, -1.0 if i % 2 else 0.0) for i in range(8)]
+    config = SceneConfig(max_objects=3, ghost_short_lived=False)
+    scene = SceneModel(config=config)
+    scene.update(frame(tracks=tracks))
+    assert [o["range"] for o in scene.objects] == [5.0, 8.0, 11.0]
+
+    config.closest_only = True
+    scene.set_config(config)
+    assert [o["range"] for o in scene.objects] == [5.0]
+
+    config.closest_only, config.show_static = False, False   # odd IDs move
+    scene.set_config(config)
+    assert all(o["moving"] for o in scene.objects)
+
+
+def test_object_limit_cannot_exceed_what_the_radar_tracks():
+    assert SceneConfig(max_objects=500).clamp().max_objects == MAX_TRACKED_OBJ
+    assert SceneConfig(max_objects=0).clamp().max_objects == 1
+
+
+def test_stats_cover_only_the_objects_shown():
+    config = SceneConfig(max_objects=2, ghost_short_lived=False)
+    scene = SceneModel(config=config)
+    scene.update(frame(tracks=[(1, -2.0, 10.0, 0.0), (2, 3.0, 20.0, 0.0),
+                               (3, 9.0, 50.0, 0.0)]))
+    assert scene.object_stats() == {"count": 2, "lat_min": -2.0, "lat_max": 3.0,
+                                    "long_min": 10.0, "long_max": 20.0}
+
+
+def test_ttc_only_for_closing_objects():
+    assert time_to_collision(20.0, -5.0) == pytest.approx(4.0)
+    assert time_to_collision(20.0, 2.0) is None
+    assert time_to_collision(20.0, -0.05) is None     # noise, not closing
+
+
+def test_zones_follow_the_configured_geometry():
+    config = SceneConfig(mois_length_m=3.0, mois_half_width_m=1.0, ghost_short_lived=False)
+    scene = SceneModel(config=config)
+    scene.update(frame(tracks=[(1, 0.5, 2.0, 0.0), (2, 0.5, 4.0, 0.0), (3, 3.0, 10.0, 0.0)]))
+    by_id = {t["id"]: t for t in scene.tracks}
+    assert by_id[1]["in_mois"] and not by_id[2]["in_mois"]
+    assert by_id[2]["in_fcws"] and not by_id[3]["in_fcws"]
+
+
+def test_settings_survive_a_round_trip_and_ignore_junk():
+    config = SceneConfig(max_objects=7, mois_enabled=True, ghost_track_radius_m=2.5)
+    restored = SceneConfig.from_dict(config.as_dict())
+    assert restored == config
+    assert SceneConfig.from_dict({"max_objects": "x", "unknown": 1}) == SceneConfig()
+
+
+def test_recording_replays_the_frames_it_stored(tmp_path):
+    recorder = SessionRecorder(str(tmp_path))
+    path = recorder.start(settings={"max_objects": 3})
+    for n in range(5):
+        recorder.add({"n": n})
+    recorder.stop()
+    header, frames = read_session(path)
+    assert header["settings"] == {"max_objects": 3}
+    assert [f["n"] for _, f in frames] == list(range(5))
+    assert all(b >= a for (a, _), (b, _) in zip(frames, frames[1:]))
+
+
+# ------------------------------------------------- area covered: trim, furthest
+
+def test_zero_trim_lets_the_outline_reach_every_detection():
+    scene = SceneModel(config=SceneConfig(coverage_trim_pct=0.0, ghost_short_lived=False))
+    for _ in range(200):
+        scene.update(frame(points=[(0.0, 10.0)], tracks=[(1, 0.0, 10.0, 0.0)]))
+    scene.update(frame(points=[(0.0, 25.0)], tracks=[(1, 0.0, 10.0, 0.0)]))
+    assert scene.coverage_extent()[2] >= 25.0
+
+    scene.set_config(SceneConfig(coverage_trim_pct=1.0, ghost_short_lived=False))
+    assert scene.coverage_extent()[2] <= 11.0        # one stray in 201 trimmed
+
+
+def test_furthest_real_skips_ghosts_and_the_last_range_bin():
+    config = SceneConfig(ghost_short_lived=False)     # ghost = no track nearby
+    scene = SceneModel(config=config)
+    scene.update(frame(points=[(0.0, 26.0), (0.0, 40.0), (0.0, 155.7)],
+                       tracks=[(1, 0.0, 26.0, 0.0), (2, 0.0, 155.7, 0.0)]))
+    # 40 m is untracked (ghost); 155.7 m is beyond the coverage map
+    assert scene.furthest_real[0] == pytest.approx(26.0)
+
+    scene.reset_coverage()
+    assert scene.furthest_real is None
+
+
+def test_changing_ghost_rules_restarts_the_furthest_record():
+    scene = SceneModel(config=SceneConfig(ghost_untracked=False, ghost_short_lived=False))
+    scene.update(frame(points=[(0.0, 40.0)]))
+    assert scene.furthest_real[0] == pytest.approx(40.0)
+    scene.set_config(SceneConfig(ghost_untracked=True, ghost_short_lived=False))
+    assert scene.furthest_real is None                 # 40 m is now a ghost
+
+
+def test_reset_map_forgets_coverage_furthest_and_point_history():
+    """Regression: RESET MAP left the 30-frame point history behind, so the
+    range-Doppler / range-azimuth panels kept old points and regrew their axes."""
+    scene = SceneModel(config=SceneConfig(ghost_untracked=False, ghost_short_lived=False))
+    for _ in range(10):
+        scene.update(frame(points=[(0.0, 40.0)]))
+    scene.reset_coverage()
+    assert len(scene.history) == 0
+    assert scene.coverage.total == 0 and scene.furthest_real is None

@@ -19,6 +19,7 @@ wrong in a vehicle - and the model says so via ego_known.
 
 import math
 from collections import deque
+from dataclasses import dataclass, fields
 
 # Residual speed above which a detection counts as moving. One Doppler bin on
 # the bench unit is about 0.13 m/s, so this sits well clear of quantisation.
@@ -27,6 +28,95 @@ MOVING_THRESHOLD_MPS = 0.6
 # Frames of point history kept for the range-Doppler / range-azimuth panels.
 # The radar sends ~4 points a frame, too sparse to read one frame at a time.
 HISTORY_FRAMES = 30
+
+# The firmware's own limit on tracked objects (wnc_header.h MAX_TRACKED_OBJ).
+# The object limit can never be set above it.
+MAX_TRACKED_OBJ = 24
+
+# Relative closing speed below which TTC is not reported: dividing by a speed
+# that is really noise gives a meaningless, huge time.
+MIN_CLOSING_MPS = 0.1
+
+
+@dataclass
+class SceneConfig:
+    """Everything an operator can change about what counts and what shows."""
+
+    # Ghosts: a point is a ghost if ANY enabled rule says so
+    ghost_untracked: bool = True       # no track within ghost_track_radius_m
+    ghost_track_radius_m: float = 1.5
+    ghost_short_lived: bool = True     # seen in < ghost_min_frames of the last ghost_window
+    ghost_min_frames: int = 3
+    ghost_window: int = 10
+    show_ghosts: bool = True
+
+    # Which objects (tracks) are shown and counted
+    show_static: bool = True
+    show_moving: bool = True
+    closest_only: bool = False
+    max_objects: int = 5               # 1 .. MAX_TRACKED_OBJ, closest first
+
+    # Visualizer modes and their zones. Defaults for FCWS follow the v2
+    # firmware corridor (+-1.75 m, 0.5-80 m). The MOIS zone is a placeholder:
+    # set it to the vehicle's MOIS specification.
+    fcws_enabled: bool = True
+    fcws_half_width_m: float = 1.75
+    fcws_min_range_m: float = 0.5
+    fcws_max_range_m: float = 80.0
+    mois_enabled: bool = False
+    mois_half_width_m: float = 1.75
+    mois_length_m: float = 3.7
+
+    # Area covered: share of detections ignored at each edge of the outline,
+    # so a few stray returns cannot stretch it. 0 = every detection counts.
+    coverage_trim_pct: float = 1.0
+
+    def clamp(self):
+        self.coverage_trim_pct = max(0.0, min(float(self.coverage_trim_pct), 10.0))
+        self.max_objects = max(1, min(int(self.max_objects), MAX_TRACKED_OBJ))
+        self.ghost_window = max(1, int(self.ghost_window))
+        self.ghost_min_frames = max(1, min(int(self.ghost_min_frames), self.ghost_window))
+        return self
+
+    def as_dict(self):
+        return {f.name: getattr(self, f.name) for f in fields(self)}
+
+    @classmethod
+    def from_dict(cls, values):
+        """Build from stored settings, ignoring unknown keys and bad values."""
+        config = cls()
+        for f in fields(cls):
+            if f.name not in (values or {}):
+                continue
+            raw = values[f.name]
+            try:
+                if f.type in (bool, 'bool'):
+                    value = raw if isinstance(raw, bool) else str(raw).lower() in ('1', 'true', 'yes')
+                elif f.type in (int, 'int'):
+                    value = int(float(raw))
+                else:
+                    value = float(raw)
+            except (TypeError, ValueError):
+                continue
+            setattr(config, f.name, value)
+        return config.clamp()
+
+
+def time_to_collision(range_m, v_range):
+    """Seconds until contact at the current relative closing speed, or None
+    when the object is not closing."""
+    if v_range >= -MIN_CLOSING_MPS or range_m <= 0:
+        return None
+    return range_m / -v_range
+
+
+def in_fcws_zone(lateral, range_m, config):
+    return (abs(lateral) <= config.fcws_half_width_m
+            and config.fcws_min_range_m <= range_m <= config.fcws_max_range_m)
+
+
+def in_mois_zone(lateral, range_m, config):
+    return abs(lateral) <= config.mois_half_width_m and 0.0 <= range_m <= config.mois_length_m
 
 
 def azimuth_deg(lateral, range_m):
@@ -120,17 +210,46 @@ class CoverageMap:
 class SceneModel:
     """Classified view of the latest frame, plus history and coverage."""
 
-    def __init__(self, history_frames=HISTORY_FRAMES, coverage=None):
+    # A point within this distance of one in an earlier frame counts as the
+    # same detection seen again, for the short-lived ghost rule.
+    PERSISTENCE_RADIUS_M = 1.0
+
+    def __init__(self, history_frames=HISTORY_FRAMES, coverage=None, config=None):
         self.coverage = coverage or CoverageMap()
+        self.config = (config or SceneConfig()).clamp()
         self.history = deque(maxlen=history_frames)
         self.points = []
         self.tracks = []
+        self.objects = []       # the tracks shown: filtered, closest first, limited
         self.ego_mps = 0.0
         self.ego_known = False
         self.ego_source = None
+        self._track_age = {}
+        # Furthest detection that is not a ghost, since the last reset:
+        # (radial m, azimuth deg, lateral, range) or None
+        self.furthest_real = None
+
+    GHOST_FIELDS = ('ghost_untracked', 'ghost_track_radius_m', 'ghost_short_lived',
+                    'ghost_min_frames', 'ghost_window')
+
+    def set_config(self, config):
+        old = self.config.as_dict()
+        self.config = config.clamp()
+        # New ghost rules redefine "real": restart the furthest-detection record
+        if any(old[name] != getattr(self.config, name) for name in self.GHOST_FIELDS):
+            self.furthest_real = None
+        self._classify()
+
+    def coverage_extent(self):
+        """Area-covered outline with the configured trim."""
+        return self.coverage.observed_extent(trim=self.config.coverage_trim_pct / 100.0)
 
     def reset_coverage(self):
+        """Forget everything accumulated: coverage, the furthest detection and
+        the point history behind the range-Doppler / range-azimuth panels."""
         self.coverage.reset()
+        self.furthest_real = None
+        self.history.clear()
 
     def update(self, frame):
         frame = frame or {}
@@ -179,12 +298,94 @@ class SceneModel:
                 'azimuth': azimuth_deg(lateral, range_m),
                 'v_lateral': v_lat, 'v_range': v_rng,
                 'ground_speed': ground, 'moving': moving,
+                'ttc': time_to_collision(range_m, v_rng),
                 'id': track.get('T_ID'),
                 'size_x': float(track.get('T_SX', 0.0) or 0.0),
                 'size_y': float(track.get('T_SY', 0.0) or 0.0),
             })
 
+        # Consecutive frames each track identity has been present
+        ages = {}
+        for track in self.tracks:
+            key = track['id']
+            if key is not None:
+                ages[key] = self._track_age.get(key, 0) + 1
+                track['age'] = ages[key]
+            else:
+                track['age'] = 1
+        self._track_age = ages
+
         self.history.append(self.points)
+        self._classify()
+
+    # ── Ghosts, zones and the visible selection ────────────────────────────
+
+    def _classify(self):
+        """Apply the current config: ghost flags, zones and what is shown."""
+        config = self.config
+        window = list(self.history)[-config.ghost_window:]
+
+        for point in self.points:
+            reasons = []
+            if config.ghost_untracked and not any(
+                    math.hypot(point['lateral'] - t['lateral'],
+                               point['range'] - t['range']) <= config.ghost_track_radius_m
+                    for t in self.tracks):
+                reasons.append('untracked')
+            if config.ghost_short_lived:
+                seen = sum(
+                    any(math.hypot(point['lateral'] - p['lateral'],
+                                   point['range'] - p['range']) <= self.PERSISTENCE_RADIUS_M
+                        for p in frame)
+                    for frame in window)
+                if seen < config.ghost_min_frames:
+                    reasons.append('short-lived')
+            point['ghost'] = bool(reasons)
+            point['ghost_reasons'] = reasons
+            point['in_fcws'] = in_fcws_zone(point['lateral'], point['range'], config)
+            point['in_mois'] = in_mois_zone(point['lateral'], point['range'], config)
+            point['visible'] = self._passes(point) and (config.show_ghosts or not point['ghost'])
+
+            # "Real" means not a ghost and inside the coverage map: returns at
+            # the radar's last range bin (~156 m on the bench unit) are an
+            # artefact, and fall outside it.
+            if (not point['ghost'] and point['radial'] < self.coverage.max_range
+                    and (self.furthest_real is None
+                         or point['radial'] > self.furthest_real[0])):
+                self.furthest_real = (point['radial'], point['azimuth'],
+                                      point['lateral'], point['range'])
+
+        for track in self.tracks:
+            # Tracks are confirmed by the radar's tracker, so only the
+            # short-lived rule applies to them.
+            track['ghost'] = (config.ghost_short_lived
+                              and track['age'] < config.ghost_min_frames)
+            track['in_fcws'] = in_fcws_zone(track['lateral'], track['range'], config)
+            track['in_mois'] = in_mois_zone(track['lateral'], track['range'], config)
+
+        candidates = sorted(
+            (t for t in self.tracks
+             if self._passes(t) and (config.show_ghosts or not t['ghost'])),
+            key=lambda t: t['radial'])
+        limit = 1 if config.closest_only else config.max_objects
+        self.objects = candidates[:limit]
+        shown = {id(t) for t in self.objects}
+        for track in self.tracks:
+            track['visible'] = id(track) in shown
+
+    def _passes(self, item):
+        return self.config.show_moving if item['moving'] else self.config.show_static
+
+    def object_stats(self):
+        """Count and extent of the objects currently shown."""
+        objects = self.objects
+        if not objects:
+            return {'count': 0, 'lat_min': None, 'lat_max': None,
+                    'long_min': None, 'long_max': None}
+        lats = [t['lateral'] for t in objects]
+        longs = [t['range'] for t in objects]
+        return {'count': len(objects), 'lat_min': min(lats), 'lat_max': max(lats),
+                'long_min': min(longs), 'long_max': max(longs)}
 
     def counts(self):
         return {
@@ -192,4 +393,5 @@ class SceneModel:
             'static_points': sum(not p['moving'] for p in self.points),
             'moving_tracks': sum(t['moving'] for t in self.tracks),
             'static_tracks': sum(not t['moving'] for t in self.tracks),
+            'ghost_points': sum(p.get('ghost', False) for p in self.points),
         }

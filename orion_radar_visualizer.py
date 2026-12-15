@@ -24,12 +24,21 @@ from PyQt5.QtCore import (QPointF, QRectF, QSettings, Qt, QThread, QTimer,
                           pyqtSignal)
 from PyQt5.QtGui import (QBrush, QColor, QFont, QFontMetrics, QPainter,
                          QPainterPath, QPen, QPixmap, QPolygonF)
-from PyQt5.QtWidgets import (QApplication, QFrame, QHBoxLayout, QHeaderView,
-                             QLabel, QMainWindow, QPushButton, QSizePolicy,
-                             QTableWidget, QTableWidgetItem, QVBoxLayout,
-                             QWidget)
+from PyQt5.QtWidgets import (QApplication, QCheckBox, QColorDialog, QDialog,
+                             QDialogButtonBox, QDoubleSpinBox, QFormLayout,
+                             QFrame, QGroupBox, QHBoxLayout, QHeaderView,
+                             QLabel, QMainWindow, QPushButton, QScrollArea,
+                             QSizePolicy, QSpinBox, QTableWidget,
+                             QTableWidgetItem, QVBoxLayout, QWidget)
 
-from scene_model import SceneModel, classify_track
+from ccvs_sender import MAX_SPEED_KMH, CcvsSender
+from scene_model import MAX_TRACKED_OBJ, SceneConfig, SceneModel, classify_track
+from session_recorder import SessionRecorder, read_session
+
+# Zones whose colour the operator can change, with their labels
+ZONE_ROLES = [('alarm_1', "FCWS L1 band"), ('alarm_2', "FCWS L2 band"),
+              ('alarm_3', "FCWS L3 band"), ('fcws_zone', "FCWS corridor"),
+              ('mois_zone', "MOIS zone")]
 
 HOST = '127.0.0.1'   # CAN Processor IP
 PORT = 5001          # CAN Processor Port
@@ -50,6 +59,7 @@ THEMES = {
         'alarm_1': '#2BD97C', 'alarm_2': '#FFB020', 'alarm_3': '#FF3B30',
         'marker_edge': '#FFFFFF',
         'coverage': '#2EC4A6', 'fov': '#8A9BB5', 'track_static': '#7D8BA3',
+        'fcws_zone': '#B48CFF', 'mois_zone': '#FF9F1C',
     },
     'light': {
         'bg_deep': '#EDF0F5', 'bg_plot': '#FFFFFF',
@@ -63,6 +73,7 @@ THEMES = {
         'alarm_1': '#15803D', 'alarm_2': '#C2740A', 'alarm_3': '#DC2626',
         'marker_edge': '#1B2430',
         'coverage': '#0E8F78', 'fov': '#5B6B85', 'track_static': '#6B778C',
+        'fcws_zone': '#7C4DDB', 'mois_zone': '#D97706',
     },
 }
 
@@ -207,6 +218,8 @@ class RadarPlotWidget(QWidget):
         self.object_counts = {}
         # Classified points/tracks and coverage, owned by the main window
         self.scene = None
+        # Operator-chosen zone colours, role -> '#RRGGBB'; empty = theme
+        self.zone_colours = {}
 
         self._grid_cache = None
         self._grid_key = None
@@ -214,6 +227,14 @@ class RadarPlotWidget(QWidget):
     def c(self, role, alpha=None):
         """Colour for a role in the active theme."""
         return theme_colour(self.theme, role, alpha)
+
+    def zc(self, role, alpha=None):
+        """Zone colour: the operator's choice if set, else the theme's."""
+        override = self.zone_colours.get(role)
+        colour = QColor(override) if override else self.c(role)
+        if alpha is not None:
+            colour.setAlpha(alpha)
+        return colour
 
     def set_theme(self, theme):
         self.theme = theme
@@ -388,19 +409,53 @@ class RadarPlotWidget(QWidget):
         painter.setRenderHint(QPainter.Antialiasing, True)
         painter.setClipRect(self.plot_rect())
 
+        config = self.scene.config if self.scene is not None else None
+        fcws_on = config is None or config.fcws_enabled
+
         self._draw_coverage(painter)
         self._draw_fov(painter)
-        self._draw_alarm_bands(painter)
+        if config is not None and config.fcws_enabled:
+            self._draw_zone(painter, -config.fcws_half_width_m, config.fcws_half_width_m,
+                            config.fcws_min_range_m, config.fcws_max_range_m,
+                            self.zc('fcws_zone'), "FCWS")
+        if config is not None and config.mois_enabled:
+            self._draw_zone(painter, -config.mois_half_width_m, config.mois_half_width_m,
+                            0.0, config.mois_length_m, self.zc('mois_zone'), "MOIS")
+        if fcws_on:
+            self._draw_alarm_bands(painter)
         self._draw_boresight(painter)
         self._draw_clusters(painter)
         self._draw_points(painter)
-        self._draw_tracks(painter)
-        self._draw_objects_of_interest(painter)
+        if self.scene is not None:
+            self._draw_scene_objects(painter)
+        else:
+            self._draw_tracks(painter)
+        # 0x510 / 0x590 are the FCWS function's own output
+        if fcws_on:
+            self._draw_objects_of_interest(painter)
 
         painter.setClipping(False)
         self._draw_ego(painter)
         self._draw_legend(painter)
         painter.end()
+
+    def _draw_zone(self, painter, lat_lo, lat_hi, range_lo, range_hi, colour, label):
+        """A rectangular zone in front of the vehicle (FCWS corridor, MOIS area)."""
+        top_left = QPointF(self.to_pixel_x(lat_lo), self.to_pixel_y(min(range_hi, self.max_range * 2)))
+        bottom_right = QPointF(self.to_pixel_x(lat_hi), self.to_pixel_y(range_lo))
+        rect = QRectF(top_left, bottom_right)
+        fill = QColor(colour)
+        fill.setAlpha(26)
+        edge = QColor(colour)
+        edge.setAlpha(190)
+        painter.setBrush(QBrush(fill))
+        painter.setPen(QPen(edge, 1.4, Qt.DashLine))
+        painter.drawRect(rect)
+        painter.setFont(QFont("Helvetica Neue", 8, QFont.DemiBold))
+        painter.setPen(QPen(edge))
+        label_y = max(rect.top(), self.plot_rect().top() + 40)
+        painter.drawText(QRectF(rect.right() + 4, label_y, 60, 14),
+                         Qt.AlignLeft | Qt.AlignVCenter, label)
 
     def _draw_alarm_bands(self, painter):
         """Shade the moving-object alarm distance bands along the range axis."""
@@ -414,7 +469,7 @@ class RadarPlotWidget(QWidget):
             except (TypeError, ValueError):
                 continue
             if value > 0:
-                levels.append((value, self.c(ALARM_ROLES[index]), ALARM_LABELS[index]))
+                levels.append((value, self.zc(ALARM_ROLES[index]), ALARM_LABELS[index]))
 
         # Paint each band only between its own bounds. Shading every band from
         # the ego outwards would stack three tints into a muddy block.
@@ -494,17 +549,28 @@ class RadarPlotWidget(QWidget):
         painter.setPen(QPen(self.c('fov', 150), 1.2, Qt.DashLine))
         painter.drawPath(self._sector_path(0.0, reach, -fov, fov))
 
-        extent = self.scene.coverage.observed_extent() if self.scene else None
+        extent = self.scene.coverage_extent() if self.scene else None
+        furthest = self.scene.furthest_real if self.scene else None
         if extent:
             az_lo, az_hi, r_max = extent
             painter.setPen(QPen(self.c('coverage', 220), 1.6))
             painter.drawPath(self._sector_path(0.0, r_max, az_lo, az_hi))
             tip = math.radians((az_lo + az_hi) / 2.0)
             label_r = min(r_max, self.max_range * 0.92)
-            self._draw_label(
-                painter, f"seen {az_lo:+.0f}° to {az_hi:+.0f}°, {r_max:.0f} m",
-                self.to_pixel_x(label_r * math.sin(tip)) + 8,
-                self.to_pixel_y(label_r * math.cos(tip)), self.c('coverage'))
+            share = 100.0 - 2 * self.scene.config.coverage_trim_pct
+            text = f"seen {az_lo:+.0f}° to {az_hi:+.0f}°, {r_max:.0f} m ({share:.0f}%)"
+            if furthest:
+                text += f"  ·  furthest {furthest[0]:.1f} m"
+            self._draw_label(painter, text,
+                             self.to_pixel_x(label_r * math.sin(tip)) + 8,
+                             self.to_pixel_y(label_r * math.cos(tip)), self.c('coverage'))
+        if furthest and self._in_view(furthest[2], furthest[3]):
+            # Diamond at the furthest real detection since the last reset
+            x, y = self.to_pixel_x(furthest[2]), self.to_pixel_y(furthest[3])
+            painter.setPen(QPen(self.c('coverage'), 1.6))
+            painter.setBrush(Qt.NoBrush)
+            painter.drawPolygon(QPolygonF([QPointF(x, y - 7), QPointF(x + 7, y),
+                                           QPointF(x, y + 7), QPointF(x - 7, y)]))
 
         rect = self.plot_rect()
         self._draw_label(painter, f"nominal ±{fov:.0f}° (assumed)",
@@ -530,15 +596,32 @@ class RadarPlotWidget(QWidget):
     def _draw_points(self, painter):
         painter.setPen(Qt.NoPen)
         if self.scene is not None:
-            # Coloured by motion over the ground, with ego speed removed
+            # Coloured by motion over the ground, with ego speed removed.
+            # Ghosts, when shown, are hollow so they never pass for real ones.
+            mois_on = self.scene.config.mois_enabled
             for point in self.scene.points:
+                if not point.get('visible', True):
+                    continue
                 if not self._in_view(point['lateral'], point['range']):
                     continue
+                centre = QPointF(self.to_pixel_x(point['lateral']),
+                                 self.to_pixel_y(point['range']))
                 colour = QColor(self.c(class_role(point)))
+                if point.get('ghost'):
+                    colour.setAlpha(150)
+                    painter.setBrush(Qt.NoBrush)
+                    painter.setPen(QPen(colour, 1.1, Qt.DotLine))
+                    painter.drawEllipse(centre, 4.2, 4.2)
+                    painter.setPen(Qt.NoPen)
+                    continue
                 colour.setAlpha(235)
                 painter.setBrush(QBrush(colour))
-                painter.drawEllipse(QPointF(self.to_pixel_x(point['lateral']),
-                                            self.to_pixel_y(point['range'])), 3.4, 3.4)
+                painter.drawEllipse(centre, 3.4, 3.4)
+                if mois_on and point.get('in_mois'):
+                    painter.setBrush(Qt.NoBrush)
+                    painter.setPen(QPen(self.zc('mois_zone'), 1.6))
+                    painter.drawEllipse(centre, 7.0, 7.0)
+                    painter.setPen(Qt.NoPen)
             return
         for point in self.detected_points:
             try:
@@ -622,6 +705,44 @@ class RadarPlotWidget(QWidget):
             track_id = track.get('T_ID', index + 1)
             state = "MOVING" if moving else "STATIC"
             label = f"ID {track_id} {state}  {range_m:.1f} m  {ground:.1f} m/s"
+            self._draw_label(painter, label, centre.x() + 13, centre.y() - 20, colour)
+
+    def _draw_scene_objects(self, painter):
+        """The objects the operator asked for: filtered, closest first, limited."""
+        config = self.scene.config
+        for index, obj in enumerate(self.scene.objects):
+            lateral, range_m = obj['lateral'], obj['range']
+            if not self._in_view(lateral, range_m):
+                continue
+            centre = QPointF(self.to_pixel_x(lateral), self.to_pixel_y(range_m))
+            colour = self.c('track' if obj['moving'] else 'track_static')
+            if obj.get('ghost'):
+                colour.setAlpha(150)
+
+            in_zone = ((config.fcws_enabled and obj.get('in_fcws'))
+                       or (config.mois_enabled and obj.get('in_mois')))
+            halo = QColor(self.zc('mois_zone') if config.mois_enabled and obj.get('in_mois')
+                          else self.zc('fcws_zone') if in_zone else colour)
+            halo.setAlpha(70 if in_zone else 38)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QBrush(halo))
+            painter.drawEllipse(centre, 17 if in_zone else 15, 17 if in_zone else 15)
+
+            heading, _ = self.object_heading(obj['v_range'], obj['v_lateral'])
+            length, width = self.object_footprint(lateral, range_m)
+            self._draw_oriented_box(painter, centre, length, width, heading,
+                                    colour, fill_alpha=30, line_width=1.5)
+            painter.setBrush(QBrush(colour))
+            painter.setPen(Qt.NoPen)
+            painter.drawEllipse(centre, 2.4, 2.4)
+            self._draw_velocity_arrow(painter, centre, obj['v_lateral'], obj['v_range'], colour)
+
+            # Identity assigned by association, not reported by the radar
+            track_id = obj['id'] if obj['id'] is not None else index + 1
+            state = "MOVING" if obj['moving'] else "STATIC"
+            ttc = f"  TTC {obj['ttc']:.1f} s" if obj['ttc'] is not None else ""
+            ghost = "  ghost" if obj.get('ghost') else ""
+            label = f"ID {track_id} {state}  {range_m:.1f} m  {obj['ground_speed']:.1f} m/s{ttc}{ghost}"
             self._draw_label(painter, label, centre.x() + 13, centre.y() - 20, colour)
 
     # Seconds of travel the velocity arrow represents, and its pixel cap so a
@@ -835,6 +956,7 @@ class RadarPlotWidget(QWidget):
             (self.c('track_static'), "static track"),
             (self.c('coverage'), "area covered"),
             (self.c('dynamic_ooi'), "object of interest"),
+            (self.c('text_dim'), "ghost (hollow)"),
         ]
         painter.setFont(QFont("Helvetica Neue", 8))
         metrics = QFontMetrics(painter.font())
@@ -994,6 +1116,8 @@ class ScatterPanel(QWidget):
             alpha = int(235 * (1.0 - age / max(len(frames), 1)) ** 1.5) + 20
             radius = 3.4 if age == 0 else 2.4
             for point in frame:
+                if not point.get('visible', True):
+                    continue
                 colour = QColor(self.c(class_role(point)))
                 colour.setAlpha(alpha)
                 painter.setBrush(QBrush(colour))
@@ -1002,7 +1126,7 @@ class ScatterPanel(QWidget):
 
     def _draw_tracks(self, painter):
         painter.setBrush(Qt.NoBrush)
-        for track in self.scene.tracks:
+        for track in self.scene.objects:
             if self.x_key == 'doppler':
                 # Radial component of the track's relative velocity
                 radial = max(track['radial'], 1e-6)
@@ -1148,20 +1272,326 @@ class AttributeCard(QFrame):
             label.style().polish(label)
 
 
+def chip(text, tooltip, checked=False):
+    """A toggle button styled as a chip."""
+    button = QPushButton(text)
+    button.setObjectName("chip")
+    button.setCheckable(True)
+    button.setChecked(checked)
+    button.setCursor(Qt.PointingHandCursor)
+    button.setToolTip(tooltip)
+    button.setFixedHeight(26)
+    return button
+
+
+class ControlCard(QFrame):
+    """Top card: what is shown (count and extent) and the toggles that decide it."""
+
+    changed = pyqtSignal()
+
+    def __init__(self, config, parent=None):
+        super(ControlCard, self).__init__(parent)
+        self.setObjectName("card")
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        self.config = config
+
+        layout = QHBoxLayout()
+        layout.setContentsMargins(14, 8, 14, 8)
+        layout.setSpacing(16)
+        self.setLayout(layout)
+
+        self.stat_labels = {}
+        for key, caption in (('count', "OBJECTS"), ('lat', "LAT min / max  m"),
+                             ('long', "LONG min / max  m")):
+            box = QVBoxLayout()
+            box.setSpacing(0)
+            value = QLabel("—")
+            value.setObjectName("statValue")
+            label = QLabel(caption)
+            label.setObjectName("caption")
+            box.addWidget(value)
+            box.addWidget(label)
+            layout.addLayout(box)
+            self.stat_labels[key] = value
+
+        layout.addSpacing(8)
+        self.toggles = {
+            'show_ghosts': chip("GHOSTS", "Show detections the ghost rules flag (drawn hollow)"),
+            'show_static': chip("STEADY", "Show static objects"),
+            'show_moving': chip("MOVING", "Show moving objects"),
+            'closest_only': chip("CLOSEST ONLY", "Show only the closest object"),
+            'fcws_enabled': chip("FCWS", "Forward collision view: corridor, alarm bands, 0x510/0x590"),
+            'mois_enabled': chip("MOIS", "Moving-off view: near-field zone and objects in it"),
+        }
+        for index, (key, button) in enumerate(self.toggles.items()):
+            if index == 4:
+                layout.addSpacing(10)
+            button.setChecked(getattr(config, key))
+            button.toggled.connect(lambda on, k=key: self._set(k, on))
+            layout.addWidget(button)
+
+        layout.addSpacing(10)
+        limit_caption = QLabel("MAX OBJECTS")
+        limit_caption.setObjectName("caption")
+        layout.addWidget(limit_caption)
+        self.limit = QSpinBox()
+        self.limit.setRange(1, MAX_TRACKED_OBJ)
+        self.limit.setValue(config.max_objects)
+        self.limit.setToolTip(f"Closest N objects; the radar tracks at most {MAX_TRACKED_OBJ}")
+        self.limit.valueChanged.connect(lambda v: self._set('max_objects', v))
+        layout.addWidget(self.limit)
+        layout.addStretch()
+
+    def _set(self, key, value):
+        setattr(self.config, key, value)
+        self.limit.setEnabled(not self.config.closest_only)
+        self.changed.emit()
+
+    def sync(self, config):
+        """Reflect a config changed elsewhere (settings dialog)."""
+        self.config = config
+        for key, button in self.toggles.items():
+            button.blockSignals(True)
+            button.setChecked(getattr(config, key))
+            button.blockSignals(False)
+        self.limit.blockSignals(True)
+        self.limit.setValue(config.max_objects)
+        self.limit.blockSignals(False)
+        self.limit.setEnabled(not config.closest_only)
+
+    def update_stats(self, stats):
+        fmt = lambda v: "—" if v is None else f"{v:+.1f}"
+        self.stat_labels['count'].setText(str(stats['count']))
+        self.stat_labels['lat'].setText(f"{fmt(stats['lat_min'])} / {fmt(stats['lat_max'])}")
+        self.stat_labels['long'].setText(f"{fmt(stats['long_min'])} / {fmt(stats['long_max'])}")
+
+
+class ObjectTableCard(QFrame):
+    """Per-object readout: position, relative velocity and TTC.
+
+    X is longitudinal and Y lateral, as in the DBC and the other cards.
+    """
+
+    HEADERS = ["ID", "X m", "Y m", "Vrel X", "Vrel Y", "TTC s", "ZONE"]
+    ROW_HEIGHT = 22
+
+    def __init__(self, parent=None):
+        super(ObjectTableCard, self).__init__(parent)
+        self.setObjectName("card")
+        layout = QVBoxLayout()
+        layout.setContentsMargins(0, 0, 0, 6)
+        layout.setSpacing(0)
+        self.setLayout(layout)
+        title = QLabel("OBJECTS  ·  CLOSEST FIRST")
+        title.setObjectName("cardTitle")
+        layout.addWidget(title)
+
+        self.table = QTableWidget(0, len(self.HEADERS))
+        self.table.setObjectName("objectTable")
+        self.table.setHorizontalHeaderLabels(self.HEADERS)
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(self.ROW_HEIGHT)
+        self.table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.table.setFocusPolicy(Qt.NoFocus)
+        self.table.setSelectionMode(QTableWidget.NoSelection)
+        self.table.setShowGrid(False)
+        layout.addWidget(self.table)
+        self._accent = QColor('#E6EDF7')
+        self._fit(1)
+
+    def set_accent(self, colour):
+        self._accent = QColor(colour)
+
+    def _fit(self, rows):
+        # Grow with the object count up to 8 rows, then scroll
+        shown = max(1, min(rows, 8))
+        self.table.setFixedHeight(24 + shown * self.ROW_HEIGHT)
+
+    def update_objects(self, objects, config):
+        self.table.setRowCount(len(objects))
+        for row, obj in enumerate(objects):
+            zone = []
+            if config.fcws_enabled and obj.get('in_fcws'):
+                zone.append("FCWS")
+            if config.mois_enabled and obj.get('in_mois'):
+                zone.append("MOIS")
+            values = [
+                "—" if obj['id'] is None else str(obj['id']),
+                f"{obj['range']:.2f}", f"{obj['lateral']:+.2f}",
+                f"{obj['v_range']:+.2f}", f"{obj['v_lateral']:+.2f}",
+                "—" if obj['ttc'] is None else f"{obj['ttc']:.1f}",
+                " ".join(zone) or ("ghost" if obj.get('ghost') else ""),
+            ]
+            for column, text in enumerate(values):
+                item = self.table.item(row, column)
+                if item is None:
+                    item = QTableWidgetItem()
+                    item.setTextAlignment(Qt.AlignCenter)
+                    self.table.setItem(row, column, item)
+                item.setText(text)
+                item.setForeground(QBrush(self._accent))
+        self._fit(len(objects))
+
+
+class SettingsDialog(QDialog):
+    """Ghost rules, zone geometry and zone colours."""
+
+    def __init__(self, config, zone_colours, theme, parent=None):
+        super(SettingsDialog, self).__init__(parent)
+        self.setWindowTitle("Visualizer settings")
+        self.config = SceneConfig.from_dict(config.as_dict())
+        self.zone_colours = dict(zone_colours)
+        self.theme = theme
+        root = QVBoxLayout()
+        self.setLayout(root)
+
+        def spin(value, lo, hi, step=0.1, decimals=2, suffix=" m"):
+            box = QDoubleSpinBox()
+            box.setRange(lo, hi)
+            box.setSingleStep(step)
+            box.setDecimals(decimals)
+            box.setSuffix(suffix)
+            box.setValue(value)
+            return box
+
+        def ispin(value, lo, hi, suffix=""):
+            box = QSpinBox()
+            box.setRange(lo, hi)
+            box.setSuffix(suffix)
+            box.setValue(value)
+            return box
+
+        c = self.config
+        ghosts = QGroupBox("Ghost rules  (a point is a ghost if any ticked rule applies)")
+        form = QFormLayout()
+        ghosts.setLayout(form)
+        self.ghost_untracked = QCheckBox("No radar track within")
+        self.ghost_untracked.setChecked(c.ghost_untracked)
+        self.ghost_radius = spin(c.ghost_track_radius_m, 0.2, 10.0)
+        form.addRow(self.ghost_untracked, self.ghost_radius)
+        self.ghost_short = QCheckBox("Seen in fewer than")
+        self.ghost_short.setChecked(c.ghost_short_lived)
+        row = QHBoxLayout()
+        self.ghost_min = ispin(c.ghost_min_frames, 1, 30, " frames")
+        self.ghost_window = ispin(c.ghost_window, 1, 30, " frames")
+        row.addWidget(self.ghost_min)
+        row.addWidget(QLabel("of the last"))
+        row.addWidget(self.ghost_window)
+        form.addRow(self.ghost_short, row)
+        root.addWidget(ghosts)
+
+        zones = QGroupBox("Zones")
+        form = QFormLayout()
+        zones.setLayout(form)
+        self.fcws_half = spin(c.fcws_half_width_m, 0.2, 10.0)
+        self.fcws_min = spin(c.fcws_min_range_m, 0.0, 50.0)
+        self.fcws_max = spin(c.fcws_max_range_m, 1.0, 200.0, step=1.0, decimals=1)
+        self.mois_half = spin(c.mois_half_width_m, 0.2, 10.0)
+        self.mois_len = spin(c.mois_length_m, 0.2, 20.0)
+        form.addRow("FCWS corridor half-width", self.fcws_half)
+        form.addRow("FCWS from", self.fcws_min)
+        form.addRow("FCWS to", self.fcws_max)
+        form.addRow("MOIS zone half-width", self.mois_half)
+        form.addRow("MOIS zone length", self.mois_len)
+        note = QLabel("MOIS defaults are placeholders: set them to the vehicle's MOIS specification.")
+        note.setWordWrap(True)
+        note.setObjectName("caption")
+        form.addRow(note)
+        root.addWidget(zones)
+
+        coverage = QGroupBox("Area covered")
+        form = QFormLayout()
+        coverage.setLayout(form)
+        self.coverage_trim = spin(c.coverage_trim_pct, 0.0, 10.0, step=0.5, decimals=1, suffix=" %")
+        form.addRow("Ignore at each edge of the outline", self.coverage_trim)
+        note = QLabel("0 % = the outline reaches every detection. "
+                      "FURTHEST always shows the furthest detection that is not a ghost.")
+        note.setWordWrap(True)
+        note.setObjectName("caption")
+        form.addRow(note)
+        root.addWidget(coverage)
+
+        colours = QGroupBox("Zone colours")
+        form = QFormLayout()
+        colours.setLayout(form)
+        self.colour_buttons = {}
+        for role, label in ZONE_ROLES:
+            button = QPushButton()
+            button.setFixedSize(90, 22)
+            button.clicked.connect(lambda _, r=role: self._pick(r))
+            self.colour_buttons[role] = button
+            form.addRow(label, button)
+        reset = QPushButton("Theme defaults")
+        reset.clicked.connect(self._reset_colours)
+        form.addRow("", reset)
+        root.addWidget(colours)
+        self._paint_buttons()
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self._accept)
+        buttons.rejected.connect(self.reject)
+        root.addWidget(buttons)
+
+    def _current(self, role):
+        return self.zone_colours.get(role) or THEMES[self.theme][role]
+
+    def _paint_buttons(self):
+        for role, button in self.colour_buttons.items():
+            colour = self._current(role)
+            button.setText(colour.upper())
+            button.setStyleSheet(f"background-color: {colour}; color: #000000;")
+
+    def _pick(self, role):
+        colour = QColorDialog.getColor(QColor(self._current(role)), self, "Zone colour")
+        if colour.isValid():
+            self.zone_colours[role] = colour.name()
+            self._paint_buttons()
+
+    def _reset_colours(self):
+        self.zone_colours = {}
+        self._paint_buttons()
+
+    def _accept(self):
+        c = self.config
+        c.ghost_untracked = self.ghost_untracked.isChecked()
+        c.ghost_track_radius_m = self.ghost_radius.value()
+        c.ghost_short_lived = self.ghost_short.isChecked()
+        c.ghost_min_frames = self.ghost_min.value()
+        c.ghost_window = self.ghost_window.value()
+        c.fcws_half_width_m = self.fcws_half.value()
+        c.fcws_min_range_m = self.fcws_min.value()
+        c.fcws_max_range_m = max(self.fcws_max.value(), self.fcws_min.value() + 0.5)
+        c.mois_half_width_m = self.mois_half.value()
+        c.mois_length_m = self.mois_len.value()
+        c.coverage_trim_pct = self.coverage_trim.value()
+        c.clamp()
+        self.accept()
+
+
 class RadarVisualizerMainWindow(QMainWindow):
     """Main window: radar scene on the left, readouts on the right."""
 
     # Frames without an alarm message before the banner clears
     ALARM_CLEAR_FRAMES = 4
 
-    def __init__(self, theme=None):
+    def __init__(self, theme=None, play=None, can_source="kvaser", can_channel="0",
+                 record_dir="recordings"):
         super(RadarVisualizerMainWindow, self).__init__()
         self.setWindowTitle("Orion Radar Visualizer")
-        self.setGeometry(60, 60, 1760, 940)
+        self.setGeometry(40, 40, 1800, 980)
 
         self.settings = QSettings("Starkenn", "OrionRadarVisualizer")
         stored = self.settings.value("theme", DEFAULT_THEME)
         self.theme = theme or (stored if stored in THEMES else DEFAULT_THEME)
+        self.config = SceneConfig.from_dict(self._load_json("scene_config"))
+        self.zone_colours = {role: colour for role, colour in self._load_json("zone_colours").items()
+                             if role in dict(ZONE_ROLES) and QColor(colour).isValid()}
+
+        # Ego speed to the radar, and recording of what is shown
+        self.ccvs = CcvsSender(source=can_source, channel=can_channel)
+        self.recorder = SessionRecorder(record_dir)
+        self.playback = None
 
         self._frame_times = deque(maxlen=40)
         self._frames_seen = 0
@@ -1173,14 +1603,18 @@ class RadarVisualizerMainWindow(QMainWindow):
         # value on it stopped being refreshed.
         self._last_seen = {}
         # Classification, point history and coverage, shared by every view
-        self.scene = SceneModel()
+        self.scene = SceneModel(config=self.config)
 
         self.setup_ui()
 
-        self.socket_thread = SocketClientThread()
-        self.socket_thread.data_received.connect(self.update_with_json)
-        self.socket_thread.connection_changed.connect(self.set_connected)
-        self.socket_thread.start()
+        if play:
+            self.socket_thread = None
+            self.start_playback(play)
+        else:
+            self.socket_thread = SocketClientThread()
+            self.socket_thread.data_received.connect(self.update_with_json)
+            self.socket_thread.connection_changed.connect(self.set_connected)
+            self.socket_thread.start()
 
         self.status_timer = QTimer()
         self.status_timer.timeout.connect(self.refresh_status)
@@ -1208,14 +1642,126 @@ class RadarVisualizerMainWindow(QMainWindow):
         self._apply_table_accents()
 
         for widget in (self.connection_label, self.alarm_banner, self.theme_button,
-                       self.reset_button):
+                       self.reset_button, self.record_button, self.settings_button,
+                       self.ccvs_button):
             self._restyle(widget)
+
+    # ── Settings ───────────────────────────────────────────────────────────
+
+    def _load_json(self, key):
+        try:
+            value = json.loads(self.settings.value(key, "{}") or "{}")
+            return value if isinstance(value, dict) else {}
+        except (TypeError, ValueError):
+            return {}
+
+    def on_config_changed(self):
+        """Toggles or settings changed: re-apply to the current frame and keep them."""
+        self.config.clamp()
+        self.scene.set_config(self.config)
+        self.settings.setValue("scene_config", json.dumps(self.config.as_dict()))
+        self._refresh_scene_views()
+
+    def open_settings(self):
+        dialog = SettingsDialog(self.config, self.zone_colours, self.theme, self)
+        if dialog.exec_() != QDialog.Accepted:
+            return
+        self.config = dialog.config
+        self.zone_colours = dialog.zone_colours
+        self.plot_widget.zone_colours = self.zone_colours
+        self.settings.setValue("zone_colours", json.dumps(self.zone_colours))
+        self.control_card.sync(self.config)
+        self.on_config_changed()
+
+    def _update_coverage_card(self):
+        share = 100.0 - 2 * self.config.coverage_trim_pct
+        card = self.coverage_table
+        card._base_title = f"AREA COVERED  ·  {share:.0f}% OUTLINE"
+        card._title.setText(card._base_title)
+        extent = self.scene.coverage_extent()
+        furthest = self.scene.furthest_real
+        card.update_data([
+            "—" if not extent else f"{extent[0]:+.0f}",
+            "—" if not extent else f"{extent[1]:+.0f}",
+            "—" if not extent else f"{extent[2]:.0f}",
+            "—" if not furthest else f"{furthest[0]:.1f}",
+        ])
+
+    def _refresh_scene_views(self):
+        self._update_coverage_card()
+        self.control_card.update_stats(self.scene.object_stats())
+        self.object_table.update_objects(self.scene.objects, self.config)
+        self.plot_widget.update()
+        for panel in (self.doppler_panel, self.azimuth_panel):
+            panel.update()
+
+    # ── Ego speed to the radar ─────────────────────────────────────────────
+
+    def toggle_ccvs(self, on):
+        if on:
+            self.ccvs.set_speed_kmh(self.speed_input.value())
+            try:
+                self.ccvs.start()
+            except Exception as e:
+                self.ccvs_button.blockSignals(True)
+                self.ccvs_button.setChecked(False)
+                self.ccvs_button.blockSignals(False)
+                self.ccvs_button.setToolTip(f"Could not open the CAN adapter: {e}")
+                self.ccvs_button.setText("SEND FAILED")
+                return
+            self.ccvs_button.setText("SENDING")
+            self.ccvs_button.setToolTip("Sending CCVS every 100 ms; click to stop")
+        else:
+            self.ccvs.stop()
+            self.ccvs_button.setText("SEND SPEED")
+            self.ccvs_button.setToolTip("Send this ego speed to the radar as J1939 CCVS")
+
+    # ── Recording and replay ───────────────────────────────────────────────
+
+    def toggle_record(self, on):
+        if on:
+            path = self.recorder.start(settings=self.config.as_dict())
+            self.record_button.setText("● REC 0")
+            self.record_button.setToolTip(f"Recording to {path}; click to stop")
+        else:
+            path = self.recorder.stop()
+            self.record_button.setText("RECORD")
+            if path:
+                self.record_button.setToolTip(
+                    f"Last recording: {path} ({self.recorder.frames} frames).\n"
+                    f"Replay: Orion_Radar_Visualizer_v1.4.py --play \"{path}\"")
+
+    def start_playback(self, path):
+        """Replay a recording at the pace it was recorded."""
+        _, frames = read_session(path)
+        self.playback = {'frames': frames, 'index': 0, 'started': time.monotonic()}
+        self.connection_label.setText("REPLAY")
+        self.connection_label.setProperty("state", "on")
+        self._restyle(self.connection_label)
+        self.ccvs_button.setEnabled(False)
+        self.playback_timer = QTimer()
+        self.playback_timer.timeout.connect(self._playback_tick)
+        self.playback_timer.start(15)
+
+    def _playback_tick(self):
+        state = self.playback
+        elapsed = time.monotonic() - state['started']
+        frames = state['frames']
+        while state['index'] < len(frames) and frames[state['index']][0] <= elapsed:
+            self.update_with_json(frames[state['index']][1])
+            state['index'] += 1
+        if state['index'] >= len(frames):
+            self.playback_timer.stop()
+            self.connection_label.setText("REPLAY END")
+            self.connection_label.setProperty("state", "off")
+            self._restyle(self.connection_label)
 
     def reset_coverage(self):
         """Forget the area covered so far, e.g. after moving the radar."""
         self.scene.reset_coverage()
         for panel in (self.doppler_panel, self.azimuth_panel):
             panel.reset_scale()
+        self._update_coverage_card()
         self.plot_widget.update()
 
     def _apply_table_accents(self):
@@ -1224,6 +1770,7 @@ class RadarVisualizerMainWindow(QMainWindow):
         self.static_obj_table.set_accent(self.c('static_ooi'))
         self.dynamic_obj_table.set_accent(self.c('dynamic_ooi'))
         self.coverage_table.set_accent(self.c('coverage'))
+        self.object_table.set_accent(self.c('text_bright'))
         for card in (self.class_table, self.stream_table, self.counts_reported):
             card.set_accent(self.c('text_bright'))
 
@@ -1240,6 +1787,15 @@ class RadarVisualizerMainWindow(QMainWindow):
         central.setLayout(root)
 
         root.addWidget(self._build_header())
+
+        controls = QWidget()
+        controls_layout = QHBoxLayout()
+        controls_layout.setContentsMargins(12, 10, 12, 0)
+        controls.setLayout(controls_layout)
+        self.control_card = ControlCard(self.config)
+        self.control_card.changed.connect(self.on_config_changed)
+        controls_layout.addWidget(self.control_card)
+        root.addWidget(controls)
 
         body = QWidget()
         body_layout = QHBoxLayout()
@@ -1267,6 +1823,7 @@ class RadarVisualizerMainWindow(QMainWindow):
 
         self.plot_widget = RadarPlotWidget(theme=self.theme)
         self.plot_widget.scene = self.scene
+        self.plot_widget.zone_colours = self.zone_colours
         body_layout.addWidget(self.plot_widget, 1)
         body_layout.addWidget(self._build_side_panel())
 
@@ -1291,6 +1848,46 @@ class RadarVisualizerMainWindow(QMainWindow):
         layout.addWidget(self.connection_label, 0, Qt.AlignVCenter)
 
         layout.addStretch()
+
+        # Ego speed sent to the radar as CCVS
+        speed_caption = QLabel("SET EGO")
+        speed_caption.setObjectName("caption")
+        layout.addWidget(speed_caption)
+        self.speed_input = QDoubleSpinBox()
+        self.speed_input.setRange(0.0, MAX_SPEED_KMH)
+        self.speed_input.setDecimals(1)
+        self.speed_input.setSingleStep(5.0)
+        self.speed_input.setSuffix(" km/h")
+        self.speed_input.setFixedWidth(104)
+        self.speed_input.setValue(float(self.settings.value("ego_kmh", 40.0)))
+        self.speed_input.valueChanged.connect(self._speed_changed)
+        layout.addWidget(self.speed_input)
+        self.ccvs_button = QPushButton("SEND SPEED")
+        self.ccvs_button.setObjectName("chip")
+        self.ccvs_button.setCheckable(True)
+        self.ccvs_button.setCursor(Qt.PointingHandCursor)
+        self.ccvs_button.setFixedSize(112, 26)
+        self.ccvs_button.setToolTip("Send this ego speed to the radar as J1939 CCVS")
+        self.ccvs_button.toggled.connect(self.toggle_ccvs)
+        layout.addWidget(self.ccvs_button)
+        layout.addSpacing(10)
+
+        self.record_button = QPushButton("RECORD")
+        self.record_button.setObjectName("recordButton")
+        self.record_button.setCheckable(True)
+        self.record_button.setCursor(Qt.PointingHandCursor)
+        self.record_button.setFixedSize(96, 26)
+        self.record_button.setToolTip("Record every frame shown, for replay with --play")
+        self.record_button.toggled.connect(self.toggle_record)
+        layout.addWidget(self.record_button)
+
+        self.settings_button = QPushButton("SETTINGS")
+        self.settings_button.setObjectName("themeToggle")
+        self.settings_button.setCursor(Qt.PointingHandCursor)
+        self.settings_button.setFixedSize(92, 26)
+        self.settings_button.setToolTip("Ghost rules, zone sizes and zone colours")
+        self.settings_button.clicked.connect(self.open_settings)
+        layout.addWidget(self.settings_button)
 
         self.reset_button = QPushButton("RESET MAP")
         self.reset_button.setObjectName("themeToggle")
@@ -1333,19 +1930,37 @@ class RadarVisualizerMainWindow(QMainWindow):
 
         return header
 
+    def _speed_changed(self, kmh):
+        self.ccvs.set_speed_kmh(kmh)
+        self.settings.setValue("ego_kmh", kmh)
+
     def _build_side_panel(self):
         panel = QWidget()
         panel.setObjectName("sidePanel")
-        panel.setFixedWidth(320)
         layout = QVBoxLayout()
-        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setContentsMargins(0, 0, 6, 0)
         layout.setSpacing(10)
         panel.setLayout(layout)
+
+        # The cards outgrow a laptop screen, so the panel scrolls
+        scroll = QScrollArea()
+        scroll.setObjectName("sideScroll")
+        scroll.setWidget(panel)
+        scroll.setWidgetResizable(True)
+        scroll.setFixedWidth(372)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setFrameShape(QFrame.NoFrame)
+
+        self.object_table = ObjectTableCard()
+        layout.addWidget(self.object_table)
 
         self.class_table = DataTableWidget(
             "Moving / static", ["MOV PTS", "STA PTS", "MOV TRK", "STA TRK"])
         self.coverage_table = DataTableWidget(
-            "Area covered", ["AZ FROM°", "AZ TO°", "RANGE m"])
+            "Area covered", ["AZ FROM°", "AZ TO°", "RANGE m", "FURTHEST m"])
+        self.coverage_table.setToolTip(
+            "Outline holding all but the configured share of detections at each edge, "
+            "and the furthest single detection that is not a ghost, since RESET MAP")
         self.static_obj_table = DataTableWidget(
             "Static object of interest", ["RANGE m", "LATERAL m"])
         self.dynamic_obj_table = DataTableWidget(
@@ -1409,7 +2024,7 @@ class RadarVisualizerMainWindow(QMainWindow):
         self.timestamp_label.setAlignment(Qt.AlignLeft)
         layout.addWidget(self.timestamp_label)
 
-        return panel
+        return scroll
 
     # ── Updates ────────────────────────────────────────────────────────────
 
@@ -1435,10 +2050,17 @@ class RadarVisualizerMainWindow(QMainWindow):
             self._frames_seen += 1
             self._frame_times.append(time.monotonic())
 
+            if self.recorder.recording:
+                self.recorder.add(json_data)
+                if self.recorder.frames % 10 == 0:
+                    self.record_button.setText(f"● REC {self.recorder.frames}")
+
             self.scene.update(json_data)
             self.plot_widget.update_data(json_data)
             for panel in (self.doppler_panel, self.azimuth_panel):
                 panel.set_scene(self.scene)
+            self.control_card.update_stats(self.scene.object_stats())
+            self.object_table.update_objects(self.scene.objects, self.config)
             self._update_ego_speed(json_data)
             self._update_alarm(json_data)
             self._update_tables(json_data)
@@ -1478,10 +2100,7 @@ class RadarVisualizerMainWindow(QMainWindow):
         self.class_table.update_data([
             counts['moving_points'], counts['static_points'],
             counts['moving_tracks'], counts['static_tracks']])
-        extent = self.scene.coverage.observed_extent()
-        if extent:
-            self.coverage_table.update_data(
-                [f"{extent[0]:+.0f}", f"{extent[1]:+.0f}", f"{extent[2]:.0f}"])
+        self._update_coverage_card()
 
         static_obj = json_data.get('Static_obj') or {}
         if static_obj:
@@ -1667,10 +2286,13 @@ class RadarVisualizerMainWindow(QMainWindow):
         widget.style().polish(widget)
 
     def closeEvent(self, event):
-        if hasattr(self, 'socket_thread'):
+        if getattr(self, 'socket_thread', None) is not None:
             self.socket_thread.stop()
         if hasattr(self, 'status_timer'):
             self.status_timer.stop()
+        # Never leave CCVS running after the window that controls it is gone
+        self.ccvs.stop()
+        self.recorder.stop()
         event.accept()
 
 
@@ -1717,6 +2339,29 @@ QMainWindow, QWidget {{ background-color: {t['bg_deep']}; color: {t['text_bright
                            background-color: {rgba(theme, 'alarm_3', 0.20)};
                            border: 1px solid {rgba(theme, 'alarm_3', 0.75)}; }}
 
+#chip {{ font-size: 10px; font-weight: 700; letter-spacing: 1px; padding: 0 10px;
+          color: {t['text_dim']}; background-color: transparent;
+          border: 1px solid {t['panel_border']}; border-radius: 13px; }}
+#chip:hover {{ color: {t['text_bright']}; }}
+#chip:checked {{ color: {t['text_bright']}; background-color: {rgba(theme, 'track', 0.18)};
+                  border: 1px solid {rgba(theme, 'track', 0.65)}; }}
+#chip:disabled {{ color: {t['grid_major']}; }}
+#recordButton {{ font-size: 10px; font-weight: 700; letter-spacing: 1.2px;
+                 color: {t['text_mid']}; background-color: {rgba(theme, 'text_dim', 0.10)};
+                 border: 1px solid {t['panel_border']}; border-radius: 13px; }}
+#recordButton:checked {{ color: #FFFFFF; background-color: {t['alarm_3']};
+                         border: 1px solid {t['alarm_3']}; }}
+#statValue {{ font-size: 17px; font-weight: 700; color: {t['text_bright']}; }}
+QSpinBox, QDoubleSpinBox {{ background-color: {t['panel_bg']}; color: {t['text_bright']};
+                            border: 1px solid {t['panel_border']}; border-radius: 4px;
+                            padding: 2px 4px; font-size: 12px; min-height: 20px; }}
+#objectTable {{ font-size: 11px; font-weight: 600; }}
+#sideScroll {{ background-color: transparent; }}
+QDialog QGroupBox {{ font-weight: 700; border: 1px solid {t['panel_border']};
+                     border-radius: 6px; margin-top: 10px; padding: 10px 8px 6px 8px; }}
+QDialog QGroupBox::title {{ subcontrol-origin: margin; left: 8px; padding: 0 4px; }}
+QCheckBox {{ color: {t['text_bright']}; }}
+
 #sidePanel {{ background-color: transparent; }}
 #card {{ background-color: {t['panel_bg']}; border: 1px solid {t['panel_border']};
          border-radius: 8px; }}
@@ -1757,6 +2402,14 @@ def parse_args(argv=None):
         description="Live radar visualizer for the Orion CAN frame processor.")
     parser.add_argument("--theme", choices=sorted(THEMES), default=None,
                         help="Start in this appearance (default: last used)")
+    parser.add_argument("--play", metavar="SESSION.jsonl", default=None,
+                        help="Replay a recording instead of connecting to the processor")
+    parser.add_argument("--can-source", default="kvaser",
+                        help="CAN interface used to send ego speed (default: kvaser)")
+    parser.add_argument("--can-channel", default="0",
+                        help="CAN channel used to send ego speed (default: 0)")
+    parser.add_argument("--record-dir", default="recordings",
+                        help="Where RECORD saves sessions (default: ./recordings)")
     return parser.parse_known_args(argv)[0]
 
 
@@ -1766,7 +2419,9 @@ def main():
     app = QApplication(sys.argv)
     app.setStyle('Fusion')
 
-    main_window = RadarVisualizerMainWindow(theme=args.theme)
+    main_window = RadarVisualizerMainWindow(
+        theme=args.theme, play=args.play, can_source=args.can_source,
+        can_channel=args.can_channel, record_dir=args.record_dir)
     main_window.show()
 
     app.radar_interface = RadarDataInterface(main_window)
