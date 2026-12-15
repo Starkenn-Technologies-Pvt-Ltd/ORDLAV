@@ -390,3 +390,14 @@ holding only the parsed CSVs you want processed:
 ```bash
 cd Analysis && ../~/.venvs/ordlav/bin/python plot_and_analyse_data.py
 ```
+
+## 2D scan study
+
+`docs/orion_scan_study.html` is a self-contained page (open it in a browser)
+comparing what the radar sees today against a proposed short-range chirp mode,
+in a street and a bench scene, plus a drive-by occupancy map. Each view is
+simulated from the firmware's chirp parameters (antennas, range bins, angle
+bins, RX high-pass filters, CFAR and its point cap) and was tuned to match
+bench captures. It is a planning aid, not a measurement: Doppler, multipath,
+ground clutter and interference are not modelled, and the short-range mode is a
+proposal that has not been built or tested on hardware.

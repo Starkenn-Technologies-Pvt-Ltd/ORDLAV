@@ -1,0 +1,673 @@
+<title>Orion 2D Scan Study</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;600;700&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+/* Layout: an engineering study sheet - narrow reading column for the argument,
+   wide instrument "screens" for the simulated radar views. Screens are dark in
+   both themes on purpose: they stand for radar displays. */
+:root {
+  --bg: #EDF0F2;
+  --panel: #FFFFFF;
+  --ink: #15202A;
+  --muted: #586572;
+  --line: #D3DAE0;
+  --accent: #0A6F7D;
+  --accent-soft: #D6ECEF;
+  --warn: #A4500F;
+
+  /* instrument screens: same in both themes */
+  --screen: #0C131A;
+  --screen-grid: #1B2631;
+  --screen-text: #8EA2B4;
+  --truth: #E6EDF3;
+  --outline: #4B5D6E;
+  --today: #FF8A3D;
+  --short: #3FD0C9;
+
+  --display: "Barlow Condensed", "Arial Narrow", "Roboto Condensed", sans-serif;
+  --body: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif;
+  --mono: "IBM Plex Mono", ui-monospace, "Cascadia Mono", Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0F151B; --panel: #151D25; --ink: #E3E9EE; --muted: #93A1AE;
+    --line: #26323D; --accent: #4CC3D2; --accent-soft: #15323A; --warn: #F0A15A;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #0F151B; --panel: #151D25; --ink: #E3E9EE; --muted: #93A1AE;
+  --line: #26323D; --accent: #4CC3D2; --accent-soft: #15323A; --warn: #F0A15A;
+  color-scheme: dark;
+}
+
+* { box-sizing: border-box; }
+body {
+  background: var(--bg); color: var(--ink); font-family: var(--body);
+  font-size: 15px; line-height: 1.55;
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+  padding-block: 28px 56px;
+}
+.wrap { max-width: 1180px; margin: 0 auto; display: grid; gap: 34px; }
+.prose { max-width: 68ch; }
+h1, h2 { font-family: var(--display); font-weight: 600; letter-spacing: 0.01em;
+         text-wrap: balance; margin: 0; line-height: 1.05; }
+h1 { font-size: clamp(34px, 5vw, 52px); }
+h2 { font-size: clamp(24px, 3vw, 32px); }
+p { margin: 0; }
+.eyebrow { font-family: var(--mono); font-size: 12px; letter-spacing: 0.12em;
+           text-transform: uppercase; color: var(--accent); }
+.lede { font-size: 17px; color: var(--muted); }
+header { display: grid; gap: 12px; }
+section { display: grid; gap: 16px; }
+.mono { font-family: var(--mono); }
+
+/* segmented controls */
+.controls { display: flex; flex-wrap: wrap; gap: 12px 20px; align-items: center; }
+.seg { display: inline-flex; border: 1px solid var(--line); border-radius: 8px;
+       overflow: hidden; background: var(--panel); }
+.seg button { font: 500 13px var(--body); color: var(--muted); background: none;
+              border: 0; padding: 7px 14px; cursor: pointer; }
+.seg button + button { border-left: 1px solid var(--line); }
+.seg button[aria-pressed="true"] { background: var(--accent-soft); color: var(--ink); }
+.seg button:focus-visible, .btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.ctl-label { font-family: var(--mono); font-size: 12px; letter-spacing: 0.08em;
+             text-transform: uppercase; color: var(--muted); }
+.btn { font: 600 13px var(--body); color: var(--ink); background: var(--panel);
+       border: 1px solid var(--line); border-radius: 8px; padding: 7px 14px; cursor: pointer; }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: var(--panel); }
+
+/* the four views */
+.views { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+.view { background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+        padding: 14px; display: grid; gap: 10px; min-width: 0; }
+.view-head { display: flex; justify-content: space-between; gap: 10px; align-items: baseline; flex-wrap: wrap; }
+.view h3 { font-family: var(--display); font-size: 22px; font-weight: 600; margin: 0; }
+.spec { font-family: var(--mono); font-size: 12px; color: var(--muted); }
+canvas.screen { width: 100%; aspect-ratio: 20 / 21; max-width: 100%; display: block;
+                border-radius: 6px; background: var(--screen); }
+.stats { display: flex; gap: 8px; flex-wrap: wrap; }
+.chip { font-family: var(--mono); font-size: 12px; padding: 3px 9px; border-radius: 999px;
+        border: 1px solid var(--line); color: var(--ink); font-variant-numeric: tabular-nums; }
+.chip.good { border-color: color-mix(in srgb, var(--accent) 55%, transparent); }
+.chip.bad { border-color: color-mix(in srgb, var(--warn) 60%, transparent); color: var(--warn); }
+.key { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 6px; vertical-align: 0; }
+
+/* map */
+.map-grid { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 20px; align-items: start; }
+canvas.map { width: 100%; aspect-ratio: 3 / 4; max-width: 100%; display: block;
+             border-radius: 8px; background: var(--screen); }
+.map-side { display: grid; gap: 14px; min-width: 0; }
+.progress { font-family: var(--mono); font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; }
+
+/* table */
+.tbl-wrap { overflow-x: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; }
+table { border-collapse: collapse; width: 100%; min-width: 720px; font-size: 14px; }
+th, td { text-align: left; padding: 10px 14px; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { font-family: var(--mono); font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase;
+     color: var(--muted); font-weight: 500; }
+tr:last-child td { border-bottom: 0; }
+td.num { font-family: var(--mono); font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+.two { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1fr); gap: 20px; }
+.note { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px 18px; }
+.note h3 { font-family: var(--display); font-size: 20px; font-weight: 600; margin: 0 0 8px; }
+.note ul { margin: 0; padding-left: 18px; display: grid; gap: 6px; color: var(--ink); }
+.note li { font-size: 14px; }
+
+@media (max-width: 760px) {
+  .views, .map-grid, .two { grid-template-columns: minmax(0, 1fr); }
+}
+@media (prefers-reduced-motion: reduce) { * { scroll-behavior: auto; } }
+</style>
+
+<div class="wrap">
+  <header>
+    <span class="eyebrow">Orion FCWS radar · AWR1843 · simulation</span>
+    <h1>How much of the street can the Orion radar draw?</h1>
+    <p class="lede prose">The same scene seen four ways: what is really there, what the radar
+      reports today, what it would report in its short-range mode, and the full range-angle
+      heatmap. Each radar view is simulated from the firmware's own settings, so the coarseness
+      you see is the hardware and configuration, not artwork.</p>
+  </header>
+
+  <section>
+    <div class="controls">
+      <span class="ctl-label">Scene</span>
+      <div class="seg" role="group" aria-label="Scene">
+        <button id="scene-street" aria-pressed="true">Street</button>
+        <button id="scene-bench" aria-pressed="false">Bench room</button>
+      </div>
+      <span class="ctl-label">Heatmap mode</span>
+      <div class="seg" role="group" aria-label="Heatmap mode">
+        <button id="heat-today" aria-pressed="false">Today</button>
+        <button id="heat-short" aria-pressed="true">Short-range</button>
+      </div>
+    </div>
+
+    <div class="views">
+      <article class="view">
+        <div class="view-head"><h3>What is there</h3><span class="spec">lidar-like reference · 0.1°</span></div>
+        <canvas class="screen" id="cv-truth" aria-label="Ground truth outline of the scene"></canvas>
+        <div class="stats" id="st-truth"></div>
+      </article>
+      <article class="view">
+        <div class="view-head"><h3><span class="key" style="background:var(--today)"></span>Today: long-range mode</h3>
+          <span class="spec">4 antennas · ~29° · 0.68 m bins · ≤9 points</span></div>
+        <canvas class="screen" id="cv-today" aria-label="Detections in today's configuration"></canvas>
+        <div class="stats" id="st-today"></div>
+      </article>
+      <article class="view">
+        <div class="view-head"><h3><span class="key" style="background:var(--short)"></span>Short-range mode (option B)</h3>
+          <span class="spec">8 antennas · ~14° · 4.3 cm bins · ≤100 points</span></div>
+        <canvas class="screen" id="cv-short" aria-label="Detections in short-range mode"></canvas>
+        <div class="stats" id="st-short"></div>
+      </article>
+      <article class="view">
+        <div class="view-head"><h3>Range–angle heatmap (option C)</h3>
+          <span class="spec" id="heat-spec">short-range · every cell, not just detections</span></div>
+        <canvas class="screen" id="cv-heat" aria-label="Range-angle heatmap"></canvas>
+        <div class="stats" id="st-heat"></div>
+      </article>
+    </div>
+    <p class="prose" style="color:var(--muted);font-size:14px">Faint outlines in the radar views show
+      where the real objects are, for comparison. A chip turns orange when an object gets no detection
+      within 1 m of it.</p>
+  </section>
+
+  <section>
+    <span class="eyebrow">Option A · software only, works today</span>
+    <h2>Build a map by driving</h2>
+    <div class="map-grid">
+      <canvas class="map" id="cv-map" aria-label="Occupancy map built while driving"></canvas>
+      <div class="map-side">
+        <p class="prose">A single radar frame is sparse. Stack many frames while the vehicle moves,
+          placing each one with ego speed (CCVS) and yaw rate, and the street fills in: parked cars,
+          poles and the building line appear as cells that keep getting hit. This is how radar
+          mapping works in production cars, and it needs no firmware change.</p>
+        <div class="controls">
+          <div class="seg" role="group" aria-label="Map radar mode">
+            <button id="map-today" aria-pressed="true">Today</button>
+            <button id="map-short" aria-pressed="false">Short-range</button>
+          </div>
+          <button class="btn primary" id="map-play">Play drive</button>
+        </div>
+        <p class="progress" id="map-progress">—</p>
+        <p class="prose" style="color:var(--muted);font-size:14px">The drive is 38 m at 36 km/h,
+          one radar frame every 80 ms, as on the bench unit. Odometry is assumed perfect here; on the
+          road, error in speed and yaw rate smears the map.</p>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <span class="eyebrow">Options compared</span>
+    <h2>What each option takes</h2>
+    <div class="tbl-wrap">
+      <table>
+        <thead><tr><th>Option</th><th>Angle res.</th><th>Range res.</th><th>Range</th><th>Closest target</th><th>Output</th><th>Work</th></tr></thead>
+        <tbody>
+          <tr><td><strong>Today</strong>: long-range mode, all 3 transmitters at once</td><td class="num">~29°</td><td class="num">0.68 m</td><td class="num">~150 m</td><td class="num">misses 1–2 m*</td><td>4–9 points/frame on CAN</td><td>None</td></tr>
+          <tr><td><strong>A</strong>: map from today's points</td><td class="num">~29°, sharper with motion</td><td class="num">0.68 m</td><td class="num">~150 m</td><td class="num">as today</td><td>Map built in ORDLAV</td><td>Software only</td></tr>
+          <tr><td><strong>B</strong>: short-range mode, transmitters in turn</td><td class="num">~14°</td><td class="num">4.3 cm</td><td class="num">~22 m</td><td class="num">0.1 m in source</td><td>Up to 100 points/frame; classic CAN has room</td><td>Firmware: enable mode, lower CFAR threshold, raise point cap; build + bench test</td></tr>
+          <tr><td><strong>B+</strong>: alternate long and short frames</td><td class="num">29° far / 14° near</td><td class="num">0.68 m / 4.3 cm</td><td class="num">150 m + 22 m</td><td class="num">0.1 m</td><td>Both point sets</td><td>Firmware: TI's two-subframe setup already in the code</td></tr>
+          <tr><td><strong>C</strong>: stream the heatmap</td><td class="num">~14°</td><td class="num">4.3 cm</td><td class="num">~22 m</td><td class="num">0.1 m</td><td>~64 KB/frame: 1–2 fps on UART, a few on CAN-FD</td><td>Firmware + UART or CAN-FD access; Leaf Light v2 has no CAN-FD</td></tr>
+          <tr><td><strong>D</strong>: raw data capture</td><td class="num">best possible</td><td class="num">4.3 cm</td><td class="num">any</td><td class="num">—</td><td>Raw ADC over LVDS</td><td>DCA1000 card + LVDS connector; lab only</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="prose" style="color:var(--muted);font-size:14px">* Measured on the bench: a target at 1 m was found in 1% of frames, at 1.5 m in 1 of 112 frames and at 2 m in 0%. A lidar resolves about 0.1–0.2°; no option here gets close to that, which is why radar maps are built from motion.</p>
+  </section>
+
+  <section class="two">
+    <div class="note">
+      <h3>How the simulation works</h3>
+      <ul>
+        <li>Rays are cast every 0.1–0.25° to find the visible surfaces; each becomes a reflector whose strength depends on object type and viewing angle.</li>
+        <li>Each reflector is spread over range bins and angle bins exactly as a 4- or 8-antenna array with half-wavelength spacing spreads it, with 32 or 64 angle bins as in the firmware.</li>
+        <li>Received power falls as 1/R⁴ and passes the receiver's high-pass filters (175 and 350 kHz), which hit near targets far harder in long-range mode.</li>
+        <li>Transmit-to-receive leakage sits in the first range bins. With 0.68 m bins it masks anything within ~2 m; with 4 cm bins it stays within 15 cm.</li>
+        <li>Detection is cell-averaging CFAR along range, then the strongest points up to the firmware's cap.</li>
+        <li>Not modelled: Doppler, multipath echoes like the 8 m return seen with the 2 m target, clutter from the ground, and interference. Real output will be noisier.</li>
+      </ul>
+    </div>
+    <div class="note">
+      <h3>Hardware facts to confirm</h3>
+      <ul>
+        <li>Antenna layout: positions of TX1–3 and RX1–4 on the PCB (TI's reference board puts TX2 higher, for elevation).</li>
+        <li>Antenna field of view and gain pattern, azimuth and elevation.</li>
+        <li>Radome material and spacing in front of the antennas.</li>
+        <li>Mounting height and tilt on the vehicle.</li>
+        <li>Which pins are brought out: CAN or CAN-FD transceiver, logging UART (921,600 baud), LVDS.</li>
+        <li>Exact chip part number and silicon revision, and the SDK version used to build.</li>
+        <li>Power and thermal limits, if transmitters are cycled faster.</li>
+      </ul>
+    </div>
+  </section>
+</div>
+
+<script>
+(() => {
+"use strict";
+const C0 = 3e8, DEG = Math.PI / 180;
+
+// ── Radar configurations, from the firmware chirp designs ───────────────────
+const CONFIGS = {
+  today: {   // mrr_config_chirp_design_MRR120.h: 3 TX together, 4 virtual antennas
+    nAnt: 4, angBins: 32, dr: 0.681, slope: 4e12, rIF: 150, K: 6e7,
+    thresholdDb: 10, cap: 9, guard: 2, train: 6, leakR: 0.55, leakP: 3e7, minRange: 0.3, colour: "--today",
+  },
+  short: {   // mrr_config_chirp_design_USRR20.h: 3 TX in turn, 8 used for azimuth
+    nAnt: 8, angBins: 64, dr: 0.0434, slope: 42e12, rIF: 22, K: 3e7,
+    thresholdDb: 9, cap: 100, guard: 6, train: 16, leakR: 0.06, leakP: 3e7, minRange: 0.1, colour: "--short",
+  },
+};
+
+// ── Scenes: x lateral (right +), y forward. Strength per metre of surface ───
+const rect = (cx, cy, w, l, label, k) => ({ kind: "poly", label, k,
+  pts: [[cx - w/2, cy - l/2], [cx + w/2, cy - l/2], [cx + w/2, cy + l/2], [cx - w/2, cy + l/2]] });
+const circ = (cx, cy, r, label, k) => ({ kind: "circ", label, k, c: [cx, cy], r });
+const wall = (x0, y0, x1, y1, label, k) => ({ kind: "poly", open: true, label, k, pts: [[x0, y0], [x1, y1]] });
+
+function streetWorld() {
+  const o = [];
+  o.push(rect(0.3, 14, 1.8, 4.5, "car ahead", 2.6));
+  [8, 15, 22, 30, 37, 48, 55].forEach((y, i) => o.push(rect(3.6, y, 1.8, 4.5, i ? "parked car" : "parked car", 2.6)));
+  [27, 41].forEach(y => o.push(rect(-3.5, y, 1.8, 4.5, "parked car", 2.6)));
+  o.push(circ(-3.9, 9, 0.25, "pedestrian", 2.2));
+  o.push(rect(-2.0, 19, 0.6, 1.8, "cyclist", 1.4));
+  [4, 18, 32, 46, 60].forEach(y => o.push(circ(5.7, y, 0.12, "pole", 7)));
+  o.push(circ(-5.5, 13, 0.12, "pole", 7));
+  o.push(wall(-6.6, 0, -6.6, 64, "building", 0.7));
+  o.push(wall(7.2, 0, 7.2, 64, "building", 0.7));
+  return o;
+}
+function benchWorld() {
+  return [
+    rect(0, 2.0, 0.5, 0.2, "2 m target", 9),
+    rect(5.9, 5.5, 1.0, 1.0, "side object", 3),
+    wall(-7, 13, 7, 13, "back wall", 1.2),
+    wall(-7, 0.3, -7, 13, "wall", 0.8),
+    wall(7, 0.3, 7, 13, "wall", 0.8),
+    rect(-3.5, 8, 1.6, 0.6, "table", 1.6),
+  ];
+}
+const SCENES = {
+  street: { world: streetWorld(), xspan: 9.5, ymax: 25 },
+  bench:  { world: benchWorld(),  xspan: 8,   ymax: 14 },
+};
+
+// ── Ray casting from the radar at (ox, oy), facing +y ───────────────────────
+function castRay(world, ox, oy, dx, dy, rmax) {
+  let best = rmax, hit = null;
+  for (const obj of world) {
+    if (obj.kind === "circ") {
+      const fx = ox - obj.c[0], fy = oy - obj.c[1];
+      const b = fx * dx + fy * dy, c = fx * fx + fy * fy - obj.r * obj.r, disc = b * b - c;
+      if (disc < 0) continue;
+      const t = -b - Math.sqrt(disc);
+      if (t > 0.05 && t < best) {
+        const hx = ox + dx * t, hy = oy + dy * t;
+        const nx = (hx - obj.c[0]) / obj.r, ny = (hy - obj.c[1]) / obj.r;
+        best = t; hit = { t, obj, cos: Math.abs(nx * dx + ny * dy) };
+      }
+    } else {
+      const p = obj.pts, n = obj.open ? p.length - 1 : p.length;
+      for (let i = 0; i < n; i++) {
+        const [x0, y0] = p[i], [x1, y1] = p[(i + 1) % p.length];
+        const ex = x1 - x0, ey = y1 - y0;
+        const den = dx * ey - dy * ex;
+        if (Math.abs(den) < 1e-12) continue;
+        const t = ((x0 - ox) * ey - (y0 - oy) * ex) / den;
+        const s = ((x0 - ox) * dy - (y0 - oy) * dx) / den;
+        if (t > 0.05 && t < best && s >= 0 && s <= 1) {
+          const len = Math.hypot(ex, ey);
+          best = t; hit = { t, obj, cos: Math.abs((-ey * dx + ex * dy) / len) };
+        }
+      }
+    }
+  }
+  return hit;
+}
+
+// Visible surface points in the radar frame, as reflectors
+function cast(world, pose, stepDeg, fovDeg, rmax) {
+  const out = [];
+  for (let a = -fovDeg; a <= fovDeg + 1e-9; a += stepDeg) {
+    const th = a * DEG, dx = Math.sin(th), dy = Math.cos(th);
+    const h = castRay(world, pose.x, pose.y, dx, dy, rmax);
+    if (!h) continue;
+    const lat = dx * h.t, fwd = dy * h.t;
+    // surface seen per ray grows with range; specular faces return more
+    const strength = h.obj.k * h.t * stepDeg * DEG * Math.pow(0.25 + 0.75 * h.cos, 2);
+    out.push({ x: lat, y: fwd, r: h.t, u: dx, a: strength, obj: h.obj });
+  }
+  return out;
+}
+
+// ── Radar response on the range x angle grid, then CFAR detection ──────────
+const hpf = (f, fc) => { const q = (f / fc) * (f / fc); return q / (1 + q); };
+function dirichlet2(n, du) {
+  const x = Math.PI * du / 2, s = Math.sin(x);
+  if (Math.abs(s) < 1e-9) return 1;
+  const v = Math.sin(n * x) / (n * s);
+  return v * v;
+}
+function simulate(cfg, refl, rmax) {
+  const NR = Math.ceil(rmax / cfg.dr) + 2, NA = cfg.angBins;
+  const P = new Float32Array(NR * NA).fill(1);          // thermal noise = 1
+  const uk = Array.from({ length: NA }, (_, k) => -1 + (2 * k + 1) / NA);
+  for (let ri = 0; ri < NR; ri++) {                     // TX -> RX leakage at near range
+    const r = ri * cfg.dr, leak = cfg.leakP * Math.exp(-((r / cfg.leakR) ** 2));
+    if (leak > 1e-3) for (let k = 0; k < NA; k++) P[ri * NA + k] += leak;
+  }
+  for (const h of refl) {
+    if (h.r > cfg.rIF || h.r > rmax) continue;
+    const f = 2 * cfg.slope * h.r / C0;
+    const element = Math.max(0, 1 - h.u * h.u);         // single-element beam pattern
+    const snr = cfg.K * h.a / Math.pow(h.r, 4) * hpf(f, 175e3) * hpf(f, 350e3) * element;
+    const r0 = h.r / cfg.dr;
+    for (let ri = Math.max(0, Math.floor(r0) - 3); ri <= Math.min(NR - 1, Math.ceil(r0) + 3); ri++) {
+      const d = ri - r0, wr = Math.exp(-2.8 * d * d);
+      if (wr < 1e-4) continue;
+      const row = ri * NA;
+      for (let k = 0; k < NA; k++) P[row + k] += snr * wr * dirichlet2(cfg.nAnt, h.u - uk[k]);
+    }
+  }
+  return { P, NR, NA, uk, cfg };
+}
+function detect(sim) {
+  const { P, NR, NA, uk, cfg } = sim, T = Math.pow(10, cfg.thresholdDb / 10);
+  const guard = cfg.guard, train = cfg.train, cand = [];
+  for (let k = 0; k < NA; k++) {
+    if (Math.abs(uk[k]) > 0.97) continue;
+    for (let ri = 1; ri < NR - 1; ri++) {
+      const v = P[ri * NA + k];
+      if (v < P[(ri - 1) * NA + k] || v < P[(ri + 1) * NA + k]) continue;
+      if ((k > 0 && v < P[ri * NA + k - 1]) || (k < NA - 1 && v < P[ri * NA + k + 1])) continue;
+      let s = 0, n = 0;
+      for (let j = ri - guard - train; j <= ri + guard + train; j++) {
+        if (j < 0 || j >= NR || Math.abs(j - ri) <= guard) continue;
+        s += P[j * NA + k]; n++;
+      }
+      if (n && v > T * (s / n)) cand.push({ ri, k, v });
+    }
+  }
+  cand.sort((a, b) => b.v - a.v);
+  return cand.slice(0, cfg.cap).map(c => {
+    const r = c.ri * cfg.dr, u = uk[c.k];
+    return { r, x: r * u, y: r * Math.sqrt(1 - u * u) };
+  }).filter(p => p.r >= cfg.minRange);
+}
+
+// ── Drawing ─────────────────────────────────────────────────────────────────
+const css = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+function setupCanvas(cv) {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const w = Math.max(1, Math.round(cv.clientWidth * dpr)), h = Math.max(1, Math.round(cv.clientHeight * dpr));
+  if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; }
+  return { ctx: cv.getContext("2d"), w, h, dpr };
+}
+function frameFor(cv, xspan, ymin, ymax) {
+  const s = setupCanvas(cv);
+  const pad = 26 * s.dpr;
+  const scale = Math.min((s.w - 2 * pad) / (2 * xspan), (s.h - 2 * pad) / (ymax - ymin));
+  const cx = s.w / 2, by = s.h - pad - (0 - ymin) * scale;
+  s.X = x => cx + x * scale; s.Y = y => by - y * scale; s.scale = scale; s.pad = pad;
+  s.xspan = xspan; s.ymin = ymin; s.ymax = ymax;
+  return s;
+}
+function drawGrid(s, step) {
+  const { ctx, dpr } = s;
+  ctx.fillStyle = css("--screen"); ctx.fillRect(0, 0, s.w, s.h);
+  ctx.strokeStyle = css("--screen-grid"); ctx.lineWidth = dpr;
+  ctx.fillStyle = css("--screen-text"); ctx.font = `${10 * dpr}px ${css("--mono")}`;
+  for (let r = step; r <= s.ymax + 0.01; r += step) {           // range rings
+    ctx.beginPath(); ctx.arc(s.X(0), s.Y(0), r * s.scale, Math.PI, 2 * Math.PI); ctx.stroke();
+    ctx.fillText(`${r} m`, s.X(0) + 4 * dpr, s.Y(r) + 12 * dpr);
+  }
+  ctx.beginPath(); ctx.moveTo(s.X(0), s.Y(0)); ctx.lineTo(s.X(0), s.Y(s.ymax)); ctx.stroke();
+}
+function drawFov(s, deg, reach) {
+  const { ctx, dpr } = s;
+  ctx.strokeStyle = css("--outline"); ctx.setLineDash([4 * dpr, 4 * dpr]); ctx.lineWidth = dpr;
+  for (const sgn of [-1, 1]) {
+    ctx.beginPath(); ctx.moveTo(s.X(0), s.Y(0));
+    ctx.lineTo(s.X(sgn * Math.sin(deg * DEG) * reach), s.Y(Math.cos(deg * DEG) * reach)); ctx.stroke();
+  }
+  ctx.setLineDash([]);
+}
+function traceShape(s, obj, ox = 0, oy = 0) {
+  const { ctx } = s;
+  ctx.beginPath();
+  if (obj.kind === "circ") ctx.arc(s.X(obj.c[0] - ox), s.Y(obj.c[1] - oy), Math.max(obj.r * s.scale, 2), 0, 2 * Math.PI);
+  else {
+    obj.pts.forEach(([x, y], i) => i ? ctx.lineTo(s.X(x - ox), s.Y(y - oy)) : ctx.moveTo(s.X(x - ox), s.Y(y - oy)));
+    if (!obj.open) ctx.closePath();
+  }
+}
+function drawOutlines(s, world, strong) {
+  const { ctx, dpr } = s;
+  ctx.strokeStyle = strong ? css("--truth") : css("--outline");
+  ctx.lineWidth = (strong ? 1.4 : 1) * dpr;
+  for (const o of world) { traceShape(s, o); ctx.stroke(); }
+}
+function drawRadar(s) {
+  const { ctx, dpr } = s;
+  ctx.fillStyle = css("--truth");
+  ctx.beginPath(); ctx.moveTo(s.X(0), s.Y(0) - 7 * dpr); ctx.lineTo(s.X(0) - 6 * dpr, s.Y(0) + 4 * dpr);
+  ctx.lineTo(s.X(0) + 6 * dpr, s.Y(0) + 4 * dpr); ctx.closePath(); ctx.fill();
+}
+function dots(s, pts, colour, radius) {
+  const { ctx, dpr } = s;
+  ctx.fillStyle = colour;
+  for (const p of pts) { ctx.beginPath(); ctx.arc(s.X(p.x), s.Y(p.y), radius * dpr, 0, 2 * Math.PI); ctx.fill(); }
+}
+// heatmap colours: screen ground -> deep teal -> cyan -> pale yellow
+const STOPS = [[12, 19, 26], [16, 58, 86], [24, 120, 140], [70, 200, 190], [240, 240, 170]];
+function cmap(t) {
+  t = Math.max(0, Math.min(1, t)) * (STOPS.length - 1);
+  const i = Math.min(STOPS.length - 2, Math.floor(t)), f = t - i, a = STOPS[i], b = STOPS[i + 1];
+  return [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f];
+}
+function drawHeat(s, sim, rmax) {
+  const { ctx } = s, { P, NR, NA, cfg } = sim;
+  const img = ctx.getImageData(0, 0, s.w, s.h), d = img.data;
+  const cx = s.X(0), cy = s.Y(0), lo = 3, hi = 52;           // dB above noise
+  for (let py = 0; py < s.h; py++) for (let px = 0; px < s.w; px++) {
+    const x = (px - cx) / s.scale, y = (cy - py) / s.scale;
+    if (y < 0) continue;
+    const r = Math.hypot(x, y);
+    if (r > rmax || r < 0.01) continue;
+    const u = x / r;
+    if (Math.abs(u) > 0.97) continue;
+    const fr = r / cfg.dr, fa = (u + 1) * NA / 2 - 0.5;
+    const r0 = Math.min(NR - 2, Math.floor(fr)), a0 = Math.max(0, Math.min(NA - 2, Math.floor(fa)));
+    const wr = fr - r0, wa = Math.max(0, Math.min(1, fa - a0));
+    const v = (P[r0 * NA + a0] * (1 - wa) + P[r0 * NA + a0 + 1] * wa) * (1 - wr)
+            + (P[(r0 + 1) * NA + a0] * (1 - wa) + P[(r0 + 1) * NA + a0 + 1] * wa) * wr;
+    const [R, G, B] = cmap((10 * Math.log10(v) - lo) / (hi - lo));
+    const i = (py * s.w + px) * 4; d[i] = R; d[i + 1] = G; d[i + 2] = B; d[i + 3] = 255;
+  }
+  ctx.putImageData(img, 0, 0);
+}
+
+// Which real objects got a detection within 1 m of a visible surface
+function scoreObjects(refl, det) {
+  const seen = new Map();
+  for (const h of refl) {
+    if (!seen.has(h.obj)) seen.set(h.obj, []);
+    seen.get(h.obj).push(h);
+  }
+  const res = [];
+  for (const [obj, hs] of seen) {
+    if (obj.label === "building" || obj.label === "wall") continue;
+    const found = det.some(p => hs.some(h => Math.hypot(p.x - h.x, p.y - h.y) <= 1.0));
+    res.push({ label: obj.label, found, r: Math.min(...hs.map(h => h.r)) });
+  }
+  return res.sort((a, b) => a.r - b.r);
+}
+function chips(el, items) {
+  el.innerHTML = "";
+  for (const it of items) {
+    const c = document.createElement("span");
+    c.className = "chip" + (it.cls ? " " + it.cls : "");
+    c.textContent = it.text; el.appendChild(c);
+  }
+}
+
+// ── State and rendering of the four views ───────────────────────────────────
+const state = { scene: "street", heat: "short", map: "today" };
+try { const saved = JSON.parse(localStorage.getItem("orion-scan") || "{}");
+      if (saved.scene in SCENES) state.scene = saved.scene;
+      if (saved.heat in CONFIGS) state.heat = saved.heat; } catch (e) {}
+
+function renderViews() {
+  const sc = SCENES[state.scene], rmax = sc.ymax + 2, step = state.scene === "street" ? 5 : 2;
+  const truth = cast(sc.world, { x: 0, y: 0 }, 0.1, 75, rmax);
+  const refl = cast(sc.world, { x: 0, y: 0 }, 0.25, 75, rmax);
+  const results = {};
+  for (const key of ["today", "short"]) {
+    const sim = simulate(CONFIGS[key], refl, rmax);
+    results[key] = { sim, det: detect(sim) };
+  }
+
+  let s = frameFor(document.getElementById("cv-truth"), sc.xspan, -0.6, sc.ymax);
+  drawGrid(s, step); drawFov(s, 60, sc.ymax); drawOutlines(s, sc.world, false);
+  dots(s, truth, css("--truth"), 1.1); drawRadar(s);
+  const labels = scoreObjects(refl, truth);
+  chips(document.getElementById("st-truth"), [{ text: `${truth.length} returns` },
+    { text: `${labels.length} objects` }]);
+
+  for (const key of ["today", "short"]) {
+    const { det } = results[key];
+    s = frameFor(document.getElementById("cv-" + key), sc.xspan, -0.6, sc.ymax);
+    drawGrid(s, step); drawFov(s, 60, sc.ymax); drawOutlines(s, sc.world, false);
+    dots(s, det, css(CONFIGS[key].colour), key === "today" ? 4 : 2.2); drawRadar(s);
+    const score = scoreObjects(refl, det);
+    const found = score.filter(o => o.found).length;
+    const items = [{ text: `${det.length} points` }, { text: `found ${found} of ${score.length}`, cls: found === score.length ? "good" : "" }];
+    score.filter(o => !o.found).slice(0, 4).forEach(o => items.push({ text: `missed ${o.label} ${o.r.toFixed(1)} m`, cls: "bad" }));
+    chips(document.getElementById("st-" + key), items);
+  }
+
+  const hk = state.heat, hsim = results[hk].sim;
+  s = frameFor(document.getElementById("cv-heat"), sc.xspan, -0.6, sc.ymax);
+  drawGrid(s, step); drawHeat(s, hsim, Math.min(rmax, CONFIGS[hk].rIF));
+  drawOutlines(s, sc.world, false); drawRadar(s);
+  document.getElementById("heat-spec").textContent =
+    hk === "short" ? "short-range · 64 angle bins × 4.3 cm" : "today · 32 angle bins × 0.68 m";
+  chips(document.getElementById("st-heat"), [
+    { text: `${hsim.NR} × ${hsim.NA} cells` },
+    { text: hk === "short" ? "≈64 KB/frame to 22 m" : "≈2.4 KB/frame to 25 m" },
+    { text: "brightness: 3–52 dB above noise" }]);
+}
+
+// ── Option A: occupancy map while driving ───────────────────────────────────
+const MAP = { cell: 0.25, x0: -9, x1: 9, y0: -2, y1: 62, frames: 48, stepM: 0.8 };
+MAP.nx = Math.round((MAP.x1 - MAP.x0) / MAP.cell); MAP.ny = Math.round((MAP.y1 - MAP.y0) / MAP.cell);
+let grid = new Float32Array(MAP.nx * MAP.ny), mapFrame = 0, playing = false, timer = null;
+const world = SCENES.street.world;
+
+function mapStep(i) {
+  const pose = { x: 0, y: i * MAP.stepM };
+  const cfg = CONFIGS[state.map], rmax = 40;
+  const det = detect(simulate(cfg, cast(world, pose, 0.25, 75, rmax), rmax));
+  for (const p of det) {
+    const gx = Math.floor((p.x + pose.x - MAP.x0) / MAP.cell), gy = Math.floor((p.y + pose.y - MAP.y0) / MAP.cell);
+    if (gx >= 0 && gx < MAP.nx && gy >= 0 && gy < MAP.ny) grid[gy * MAP.nx + gx] += 1;
+  }
+  return { pose, det };
+}
+function drawMap(current) {
+  const cv = document.getElementById("cv-map");
+  const s = setupCanvas(cv), { ctx, dpr } = s, pad = 14 * dpr;
+  const scale = Math.min((s.w - 2 * pad) / (MAP.x1 - MAP.x0), (s.h - 2 * pad) / (MAP.y1 - MAP.y0));
+  const X = x => s.w / 2 + x * scale, Y = y => s.h - pad - (y - MAP.y0) * scale;
+  const ms = { ctx, dpr, X, Y, scale };
+  ctx.fillStyle = css("--screen"); ctx.fillRect(0, 0, s.w, s.h);
+  ctx.strokeStyle = css("--screen-grid"); ctx.lineWidth = dpr;
+  ctx.fillStyle = css("--screen-text"); ctx.font = `${10 * dpr}px ${css("--mono")}`;
+  for (let y = 0; y <= MAP.y1; y += 10) {
+    ctx.beginPath(); ctx.moveTo(X(MAP.x0), Y(y)); ctx.lineTo(X(MAP.x1), Y(y)); ctx.stroke();
+    ctx.fillText(`${y} m`, X(MAP.x0) + 4 * dpr, Y(y) - 3 * dpr);
+  }
+  ctx.strokeStyle = css("--outline"); ctx.lineWidth = dpr;
+  for (const o of world) { traceShape(ms, o); ctx.stroke(); }
+  let peak = 0; for (const v of grid) peak = Math.max(peak, v);
+  const [R, G, B] = hexRgb(css(CONFIGS[state.map].colour));
+  for (let gy = 0; gy < MAP.ny; gy++) for (let gx = 0; gx < MAP.nx; gx++) {
+    const v = grid[gy * MAP.nx + gx];
+    if (!v) continue;
+    ctx.fillStyle = `rgba(${R},${G},${B},${0.25 + 0.75 * Math.log1p(v) / Math.log1p(peak)})`;
+    const x = MAP.x0 + gx * MAP.cell, y = MAP.y0 + gy * MAP.cell;
+    ctx.fillRect(X(x), Y(y + MAP.cell), MAP.cell * scale + 0.5, MAP.cell * scale + 0.5);
+  }
+  if (current) {
+    const p = current.pose;
+    ctx.fillStyle = css("--truth");
+    ctx.fillRect(X(p.x - 0.9), Y(p.y), 1.8 * scale, 4.5 * scale);   // the vehicle, radar at its front
+    ctx.fillStyle = css("--truth");
+    for (const d of current.det) { ctx.beginPath(); ctx.arc(X(d.x + p.x), Y(d.y + p.y), 2.4 * dpr, 0, 2 * Math.PI); ctx.fill(); }
+  }
+}
+function hexRgb(h) {
+  h = h.replace("#", "");
+  return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16)];
+}
+function mapProgress(i, done) {
+  const filled = grid.reduce((n, v) => n + (v > 0 ? 1 : 0), 0);
+  document.getElementById("map-progress").textContent =
+    `${done ? "Drive complete" : "Driving"} · frame ${i} of ${MAP.frames} · ${(i * MAP.stepM).toFixed(1)} m · ${filled} cells hit`;
+}
+function buildFullMap() {           // the page opens on the finished map
+  stopPlay();
+  grid = new Float32Array(MAP.nx * MAP.ny);
+  let last = null;
+  for (let i = 0; i < MAP.frames; i++) last = mapStep(i);
+  drawMap(last); mapProgress(MAP.frames, true);
+}
+function stopPlay() { playing = false; if (timer) clearTimeout(timer); timer = null;
+  document.getElementById("map-play").textContent = "Play drive"; }
+function play() {
+  if (playing) { stopPlay(); return; }
+  grid = new Float32Array(MAP.nx * MAP.ny); mapFrame = 0; playing = true;
+  document.getElementById("map-play").textContent = "Stop";
+  const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const tick = () => {
+    if (!playing) return;
+    const cur = mapStep(mapFrame++); drawMap(cur); mapProgress(mapFrame, mapFrame >= MAP.frames);
+    if (mapFrame >= MAP.frames) { stopPlay(); return; }
+    timer = setTimeout(tick, reduce ? 0 : 80);
+  };
+  tick();
+}
+
+// ── Controls ────────────────────────────────────────────────────────────────
+function press(groupIds, active) {
+  for (const id of groupIds) document.getElementById(id).setAttribute("aria-pressed", String(id === active));
+}
+function save() { try { localStorage.setItem("orion-scan", JSON.stringify({ scene: state.scene, heat: state.heat })); } catch (e) {} }
+function bind(id, fn) { document.getElementById(id).addEventListener("click", fn); }
+bind("scene-street", () => { state.scene = "street"; press(["scene-street", "scene-bench"], "scene-street"); save(); renderViews(); });
+bind("scene-bench", () => { state.scene = "bench"; press(["scene-street", "scene-bench"], "scene-bench"); save(); renderViews(); });
+bind("heat-today", () => { state.heat = "today"; press(["heat-today", "heat-short"], "heat-today"); save(); renderViews(); });
+bind("heat-short", () => { state.heat = "short"; press(["heat-today", "heat-short"], "heat-short"); save(); renderViews(); });
+bind("map-today", () => { state.map = "today"; press(["map-today", "map-short"], "map-today"); buildFullMap(); });
+bind("map-short", () => { state.map = "short"; press(["map-today", "map-short"], "map-short"); buildFullMap(); });
+bind("map-play", play);
+
+press(["scene-street", "scene-bench"], "scene-" + state.scene);
+press(["heat-today", "heat-short"], "heat-" + state.heat);
+
+function renderAll() { renderViews(); if (!playing) buildFullMap(); }
+let resizeTimer = null;
+window.addEventListener("resize", () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(renderAll, 150); });
+window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", renderAll);
+new MutationObserver(renderAll).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+if (document.fonts && document.fonts.ready) document.fonts.ready.then(renderAll);
+renderAll();
+})();
+</script>
