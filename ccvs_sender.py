@@ -2,20 +2,16 @@
 """
 Send ego speed to the radar as J1939 CCVS from inside the visualizer.
 
-The same frames tools/inject_vehicle_data.py sends, every 100 ms, on its own
-handle to the CAN adapter. The processor sees them too (it enables local TX
+The same frames tools/inject_vehicle_data.py sends (both use j1939_ccvs),
+every 100 ms, on its own handle to the CAN adapter. The processor sees them too (it enables local TX
 echo), so they land in the raw log and drive the ego-speed readout.
 """
 
-import os
-import sys
 import threading
 import time
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "tools"))
-
-import can_source  # noqa: E402
-from inject_vehicle_data import CCVS_ID, CCVS_PERIOD_S, encode_ccvs  # noqa: E402
+import can_source
+from j1939_ccvs import CCVS_ID, CCVS_PERIOD_S, encode_ccvs
 
 MAX_SPEED_KMH = 250.0   # J1939 SPN 84 covers 0-250.996 km/h
 

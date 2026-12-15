@@ -36,36 +36,11 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import can_source
 
-# J1939 CCVS1, PGN 65265, source address 0x11 — a 29-bit extended identifier.
-CCVS_ID = 0x18FEF111
-CCVS_PERIOD_S = 0.1          # CCVS1 is a 100 ms message
+from j1939_ccvs import (CCVS_ID, CCVS_PERIOD_S, KMH_PER_LSB,  # noqa: E402,F401
+                         MPS_PER_KMH, decode_ccvs, encode_ccvs)
 
 YAW_ID = 0x3F7
 YAW_PERIOD_S = 0.02
-
-# Firmware constants, reproduced exactly so the round-trip can be asserted.
-KMH_PER_LSB = 0.00391        # ~1/256 km/h
-MPS_PER_KMH = 0.278
-
-
-def encode_ccvs(speed_mps):
-    """J1939 CCVS frame carrying wheel-based vehicle speed in bytes 1-2."""
-    kmh = speed_mps / MPS_PER_KMH
-    raw = int(round(kmh / KMH_PER_LSB))
-    raw = max(0, min(raw, 0xFFFF))
-    data = bytearray(8)
-    data[0] = 0xFF               # two-speed switch etc: not available
-    data[1] = raw & 0xFF
-    data[2] = (raw >> 8) & 0xFF
-    for i in range(3, 8):
-        data[i] = 0xFF           # J1939 "not available" for unused SPNs
-    return bytes(data)
-
-
-def decode_ccvs(data):
-    """The firmware's own decode, for verifying what we just encoded."""
-    return ((data[1] | (data[2] << 8)) * KMH_PER_LSB) * MPS_PER_KMH
-
 
 def encode_yaw(yaw_rate):
     """0x3F7: sign at bit 35, magnitude bits 36-49 at 0.01 (DBC V6)."""

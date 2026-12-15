@@ -24,6 +24,7 @@ import os
 
 import can_source
 from object_tracker import ObjectTracker
+from j1939_ccvs import CCVS_ID, decode_ccvs
 
 import sys
 if sys.platform.startswith("win") and hasattr(sys.stdout, "reconfigure"):
@@ -76,18 +77,13 @@ can_ids_to_filter = [
 # (0x0E1, 0x334-0x338, 0x500 on the bench unit) are evidence too.
 FRAME_IDS = frozenset(can_ids_to_filter)
 
-# J1939 CCVS, where the radar actually takes ego speed from (mss_main.c:821).
-# It is extended, so it never enters a frame; the latest value is carried into
-# each frame as ego_speed when no 0x3F5 is present.
-CCVS_ID = 0x18FEF111
+# J1939 CCVS (CCVS_ID, from j1939_ccvs), where the radar actually takes ego
+# speed from (mss_main.c:821). It is extended, so it never enters a frame; the
+# latest value is carried into each frame as ego_speed when no 0x3F5 is present.
+
 # A CCVS older than this, relative to the frame, is not reported as ego speed
 CCVS_MAX_AGE_S = 1.0
 
-
-def decode_ccvs(data):
-    """The firmware's decode: bytes 1-2, ~1/256 km/h per LSB, to m/s.
-    Kept identical to tools/inject_vehicle_data.decode_ccvs."""
-    return ((data[1] | (data[2] << 8)) * 0.00391) * 0.278
 
 FRAME_START_DATA = "02 01 04 03 06 05 08 07"  # Frame delimiter data pattern
 
