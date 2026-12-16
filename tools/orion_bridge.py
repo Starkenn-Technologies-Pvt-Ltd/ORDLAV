@@ -113,15 +113,36 @@ def main():
     import can
     clients = Clients()
     threading.Thread(target=serve, args=(clients,), daemon=True).start()
-    bus = can.Bus(interface="kvaser", channel=args.channel, bitrate=args.bitrate)
+    def open_bus():
+        while True:
+            try:
+                return can.Bus(interface="kvaser", channel=args.channel, bitrate=args.bitrate)
+            except Exception as ex:  # adapter unplugged: keep trying
+                print("Kvaser open failed (%s), retrying in 2 s" % ex, flush=True)
+                time.sleep(2)
+
+    bus = open_bus()
     print("orion_bridge: Kvaser ch %d -> localhost:%d (%s points)" % (
         args.channel, PORT, "all" if args.all_points else "accepted"), flush=True)
 
     hdr, points, tracks = None, [], []
     n_frames, last_stat, last_keep = 0, time.time(), time.time()
+    last_rx = time.time()
     try:
         while True:
-            msg = bus.recv(0.2)
+            try:
+                msg = bus.recv(0.2)
+            except can.CanError as ex:
+                # USB drop or driver error: close, reopen, carry on serving the visualizer.
+                print("CAN error (%s), reopening Kvaser" % ex, flush=True)
+                try:
+                    bus.shutdown()
+                except Exception:
+                    pass
+                time.sleep(1)
+                bus = open_bus()
+                hdr, points, tracks = None, [], []
+                continue
             now = time.time()
             if now - last_keep > 1.0:
                 clients.send(json.dumps({"_keepalive": 1}))
@@ -129,6 +150,19 @@ def main():
             if now - last_stat > 5.0:
                 print("frames %d, clients %d" % (n_frames, clients.count()), flush=True)
                 last_stat = now
+            if msg is not None:
+                last_rx = now
+            elif now - last_rx > 3.0:
+                # A handle opened while the adapter was replugged can stay silent
+                # without raising; reopen it.
+                print("no CAN traffic for 3 s, reopening Kvaser", flush=True)
+                try:
+                    bus.shutdown()
+                except Exception:
+                    pass
+                bus = open_bus()
+                last_rx = time.time()
+                continue
             if msg is None or msg.is_error_frame or msg.is_extended_id:
                 continue
             mid, d = msg.arbitration_id, bytes(msg.data)
@@ -145,7 +179,10 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
-        bus.shutdown()
+        try:
+            bus.shutdown()
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":
