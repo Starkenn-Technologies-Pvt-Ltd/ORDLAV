@@ -1,5 +1,7 @@
 # Handoff prompt — paste this into a new Claude Code session on the bench PC
 
+> **Newer state (Orion firmware, Windows visualizer setup): read `NEXT_SESSION.md` first.**
+
 ---
 
 You are picking up radar validation work for Starkenn's Orion FCWS radar. I
