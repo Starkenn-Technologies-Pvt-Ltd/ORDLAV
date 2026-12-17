@@ -291,3 +291,43 @@ def test_reset_map_forgets_coverage_furthest_and_point_history():
     scene.reset_coverage()
     assert len(scene.history) == 0
     assert scene.coverage.total == 0 and scene.furthest_real is None
+
+
+# ── Modes, detection limit and reset ───────────────────────────────────────
+
+def test_modes_are_mutually_exclusive_and_default_to_normal():
+    from scene_model import active_mode
+    assert active_mode(SceneConfig()) == 'normal'
+    both = SceneConfig(fcws_enabled=True, mois_enabled=True).clamp()
+    assert active_mode(both) == 'fcws' and not both.mois_enabled
+
+
+def test_only_objects_inside_the_active_limit_are_objects():
+    tracks = [(1, 0.0, 10.0, 0.0), (2, 5.0, 10.0, 0.0), (3, 0.0, 60.0, 0.0)]
+    # NORMAL with a 30 m / +-4 m limit: track 1 inside, 2 too wide, 3 too far
+    config = SceneConfig(ghost_short_lived=False, max_objects=10,
+                         normal_max_range_m=30.0, normal_half_width_m=4.0)
+    scene = SceneModel(config=config)
+    scene.update(frame(points=[(0.0, 10.0), (0.0, 60.0)], tracks=tracks))
+    assert [t["id"] for t in scene.objects] == [1]
+    assert sorted(t["id"] for t in scene.outside) == [2, 3]
+    assert [p["in_limit"] for p in scene.points] == [True, False]
+    assert scene.counts()["static_tracks"] == 1 and scene.counts()["static_points"] == 1
+    # FCWS: the corridor is the limit (+-1.75 m, 0.5-80 m)
+    config.fcws_enabled = True
+    scene.set_config(config)
+    assert sorted(t["id"] for t in scene.objects) == [1, 3]
+    # MOIS: only the near zone (3.7 m) - nothing here
+    config.fcws_enabled, config.mois_enabled = False, True
+    scene.set_config(config)
+    assert scene.objects == [] and len(scene.outside) == 3
+
+
+def test_reset_cleans_the_entire_map():
+    scene = SceneModel(config=SceneConfig(ghost_short_lived=False))
+    scene.update(frame(points=[(0.0, 10.0)], tracks=[(1, 0.0, 10.0, 0.0)]))
+    assert scene.points and scene.objects and scene.history
+    scene.reset()
+    assert (scene.points, scene.tracks, scene.objects, scene.outside) == ([], [], [], [])
+    assert not scene.history and scene.furthest_real is None
+    assert scene.coverage.cells() == [] or not any(scene.coverage.cells())

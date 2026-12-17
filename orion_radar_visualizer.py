@@ -24,7 +24,7 @@ from PyQt5.QtCore import (QPointF, QRectF, QSettings, Qt, QThread, QTimer,
                           pyqtSignal)
 from PyQt5.QtGui import (QBrush, QColor, QFont, QFontMetrics, QPainter,
                          QPainterPath, QPen, QPixmap, QPolygonF)
-from PyQt5.QtWidgets import (QApplication, QCheckBox, QColorDialog, QDialog,
+from PyQt5.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QColorDialog, QDialog,
                              QDialogButtonBox, QDoubleSpinBox, QFormLayout,
                              QFrame, QGroupBox, QHBoxLayout, QHeaderView,
                              QLabel, QMainWindow, QPushButton, QScrollArea,
@@ -32,7 +32,8 @@ from PyQt5.QtWidgets import (QApplication, QCheckBox, QColorDialog, QDialog,
                              QTableWidgetItem, QVBoxLayout, QWidget)
 
 from ccvs_sender import MAX_SPEED_KMH, CcvsSender
-from scene_model import MAX_TRACKED_OBJ, SceneConfig, SceneModel, classify_track
+from scene_model import (MAX_TRACKED_OBJ, SceneConfig, SceneModel, active_mode,
+                         classify_track)
 from session_recorder import SessionRecorder, read_session
 
 # Zones whose colour the operator can change, with their labels
@@ -421,12 +422,16 @@ class RadarPlotWidget(QWidget):
         if config is not None and config.mois_enabled:
             self._draw_zone(painter, -config.mois_half_width_m, config.mois_half_width_m,
                             0.0, config.mois_length_m, self.zc('mois_zone'), "MOIS")
+        if config is not None and active_mode(config) == 'normal':
+            self._draw_zone(painter, -config.normal_half_width_m, config.normal_half_width_m,
+                            0.0, config.normal_max_range_m, self.c('text_mid'), "LIMIT")
         if fcws_on:
             self._draw_alarm_bands(painter)
         self._draw_boresight(painter)
         self._draw_clusters(painter)
         self._draw_points(painter)
         if self.scene is not None:
+            self._draw_outside_objects(painter)
             self._draw_scene_objects(painter)
         else:
             self._draw_tracks(painter)
@@ -606,7 +611,14 @@ class RadarPlotWidget(QWidget):
                     continue
                 centre = QPointF(self.to_pixel_x(point['lateral']),
                                  self.to_pixel_y(point['range']))
-                colour = QColor(self.c(class_role(point)))
+                inside = point.get('in_limit', True)
+                # Outside the active mode's limit: not a detection, drawn grey
+                colour = QColor(self.c(class_role(point) if inside else 'text_dim'))
+                if not inside:
+                    colour.setAlpha(120)
+                    painter.setBrush(QBrush(colour))
+                    painter.drawEllipse(centre, 2.6, 2.6)
+                    continue
                 if point.get('ghost'):
                     colour.setAlpha(150)
                     painter.setBrush(Qt.NoBrush)
@@ -706,6 +718,23 @@ class RadarPlotWidget(QWidget):
             state = "MOVING" if moving else "STATIC"
             label = f"ID {track_id} {state}  {range_m:.1f} m  {ground:.1f} m/s"
             self._draw_label(painter, label, centre.x() + 13, centre.y() - 20, colour)
+
+    def _draw_outside_objects(self, painter):
+        """Tracks outside the active limit: grey outline and range only."""
+        grey = QColor(self.c('text_dim'))
+        grey.setAlpha(150)
+        for obj in self.scene.outside:
+            lateral, range_m = obj['lateral'], obj['range']
+            if not self._in_view(lateral, range_m):
+                continue
+            centre = QPointF(self.to_pixel_x(lateral), self.to_pixel_y(range_m))
+            heading, _ = self.object_heading(obj['v_range'], obj['v_lateral'])
+            length, width = self.object_footprint(lateral, range_m)
+            self._draw_oriented_box(painter, centre, length, width, heading,
+                                    grey, fill_alpha=0, line_width=1.0)
+            track_id = obj['id'] if obj['id'] is not None else "-"
+            self._draw_label(painter, f"ID {track_id}  {range_m:.1f} m  outside limit",
+                             centre.x() + 13, centre.y() - 20, grey)
 
     def _draw_scene_objects(self, painter):
         """The objects the operator asked for: filtered, closest first, limited."""
@@ -1118,8 +1147,9 @@ class ScatterPanel(QWidget):
             for point in frame:
                 if not point.get('visible', True):
                     continue
-                colour = QColor(self.c(class_role(point)))
-                colour.setAlpha(alpha)
+                inside = point.get('in_limit', True)
+                colour = QColor(self.c(class_role(point) if inside else 'text_dim'))
+                colour.setAlpha(alpha if inside else min(alpha, 90))
                 painter.setBrush(QBrush(colour))
                 painter.drawEllipse(self.to_pixel(point[self.x_key], point['radial']),
                                     radius, radius)
@@ -1320,14 +1350,26 @@ class ControlCard(QFrame):
             'show_static': chip("STEADY", "Show static objects"),
             'show_moving': chip("MOVING", "Show moving objects"),
             'closest_only': chip("CLOSEST ONLY", "Show only the closest object"),
-            'fcws_enabled': chip("FCWS", "Forward collision view: corridor, alarm bands, 0x510/0x590"),
-            'mois_enabled': chip("MOIS", "Moving-off view: near-field zone and objects in it"),
         }
-        for index, (key, button) in enumerate(self.toggles.items()):
-            if index == 4:
-                layout.addSpacing(10)
+        for key, button in self.toggles.items():
             button.setChecked(getattr(config, key))
             button.toggled.connect(lambda on, k=key: self._set(k, on))
+            layout.addWidget(button)
+
+        # Modes are mutually exclusive: one is always active, and its area
+        # (Settings) is the detection limit - objects outside it are grey.
+        layout.addSpacing(10)
+        self.mode_buttons = {
+            'normal': chip("NORMAL", "Normal radar view: objects inside the Normal range/width limit (Settings)"),
+            'fcws': chip("FCWS", "Forward collision view: only objects in the FCWS corridor; alarm bands, 0x510/0x590"),
+            'mois': chip("MOIS", "Moving-off view: only objects in the MOIS zone"),
+        }
+        self.mode_group = QButtonGroup(self)
+        self.mode_group.setExclusive(True)
+        for mode, button in self.mode_buttons.items():
+            self.mode_group.addButton(button)
+            button.setChecked(active_mode(config) == mode)
+            button.toggled.connect(lambda on, m=mode: on and self._set_mode(m))
             layout.addWidget(button)
 
         layout.addSpacing(10)
@@ -1347,12 +1389,21 @@ class ControlCard(QFrame):
         self.limit.setEnabled(not self.config.closest_only)
         self.changed.emit()
 
+    def _set_mode(self, mode):
+        self.config.fcws_enabled = mode == 'fcws'
+        self.config.mois_enabled = mode == 'mois'
+        self.changed.emit()
+
     def sync(self, config):
         """Reflect a config changed elsewhere (settings dialog)."""
         self.config = config
         for key, button in self.toggles.items():
             button.blockSignals(True)
             button.setChecked(getattr(config, key))
+            button.blockSignals(False)
+        for mode, button in self.mode_buttons.items():
+            button.blockSignals(True)
+            button.setChecked(active_mode(config) == mode)
             button.blockSignals(False)
         self.limit.blockSignals(True)
         self.limit.setValue(config.max_objects)
@@ -1489,11 +1540,15 @@ class SettingsDialog(QDialog):
         self.fcws_max = spin(c.fcws_max_range_m, 1.0, 200.0, step=1.0, decimals=1)
         self.mois_half = spin(c.mois_half_width_m, 0.2, 10.0)
         self.mois_len = spin(c.mois_length_m, 0.2, 20.0)
+        self.normal_range = spin(c.normal_max_range_m, 1.0, 300.0, step=1.0, decimals=1)
+        self.normal_half = spin(c.normal_half_width_m, 0.5, 150.0, step=0.5, decimals=1)
         form.addRow("FCWS corridor half-width", self.fcws_half)
         form.addRow("FCWS from", self.fcws_min)
         form.addRow("FCWS to", self.fcws_max)
         form.addRow("MOIS zone half-width", self.mois_half)
         form.addRow("MOIS zone length", self.mois_len)
+        form.addRow("NORMAL max range", self.normal_range)
+        form.addRow("NORMAL half-width", self.normal_half)
         note = QLabel("MOIS defaults are placeholders: set them to the vehicle's MOIS specification.")
         note.setWordWrap(True)
         note.setObjectName("caption")
@@ -1564,6 +1619,8 @@ class SettingsDialog(QDialog):
         c.fcws_max_range_m = max(self.fcws_max.value(), self.fcws_min.value() + 0.5)
         c.mois_half_width_m = self.mois_half.value()
         c.mois_length_m = self.mois_len.value()
+        c.normal_max_range_m = self.normal_range.value()
+        c.normal_half_width_m = self.normal_half.value()
         c.coverage_trim_pct = self.coverage_trim.value()
         c.clamp()
         self.accept()
@@ -1757,11 +1814,26 @@ class RadarVisualizerMainWindow(QMainWindow):
             self._restyle(self.connection_label)
 
     def reset_coverage(self):
-        """Forget the area covered so far, e.g. after moving the radar."""
-        self.scene.reset_coverage()
+        """RESET MAP: clean the entire map, e.g. after moving the radar.
+
+        Clears the area covered, the furthest detection, point history, the
+        current points / tracks / objects, the objects of interest and the
+        panel scales. The next frame from the radar starts a fresh map."""
+        self.scene.reset()
+        self.plot_widget.update_data({})
         for panel in (self.doppler_panel, self.azimuth_panel):
             panel.reset_scale()
-        self._update_coverage_card()
+            panel.set_scene(self.scene)
+        self.control_card.update_stats(self.scene.object_stats())
+        self.object_table.update_objects(self.scene.objects, self.config)
+        try:
+            self.static_obj_table.update_data(['—'] * 2)
+            self.dynamic_obj_table.update_data(['—'] * 4)
+            self.counts_reported.update_data(['—'] * 2)
+            self._update_object_card({})
+            self._update_tables({})
+        except Exception as e:
+            print(f"Error resetting tables: {e}")
         self.plot_widget.update()
 
     def _apply_table_accents(self):
@@ -1893,7 +1965,7 @@ class RadarVisualizerMainWindow(QMainWindow):
         self.reset_button.setObjectName("themeToggle")
         self.reset_button.setCursor(Qt.PointingHandCursor)
         self.reset_button.setFixedSize(104, 26)
-        self.reset_button.setToolTip("Clear the area-covered map and panel scales")
+        self.reset_button.setToolTip("Clean the entire map: points, objects, area covered, history and panel scales")
         self.reset_button.clicked.connect(self.reset_coverage)
         layout.addWidget(self.reset_button)
 

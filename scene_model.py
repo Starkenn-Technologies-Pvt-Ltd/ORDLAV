@@ -59,19 +59,27 @@ class SceneConfig:
     # Visualizer modes and their zones. Defaults for FCWS follow the v2
     # firmware corridor (+-1.75 m, 0.5-80 m). The MOIS zone is a placeholder:
     # set it to the vehicle's MOIS specification.
-    fcws_enabled: bool = True
+    fcws_enabled: bool = False         # default mode is NORMAL
     fcws_half_width_m: float = 1.75
     fcws_min_range_m: float = 0.5
     fcws_max_range_m: float = 80.0
     mois_enabled: bool = False
     mois_half_width_m: float = 1.75
     mois_length_m: float = 3.7
+    # NORMAL mode (neither FCWS nor MOIS): the area objects are detected in.
+    # Modes are mutually exclusive; whichever is active sets the limit, and
+    # anything outside it is drawn grey and not counted as an object.
+    normal_max_range_m: float = 150.0
+    normal_half_width_m: float = 50.0
 
     # Area covered: share of detections ignored at each edge of the outline,
     # so a few stray returns cannot stretch it. 0 = every detection counts.
     coverage_trim_pct: float = 1.0
 
     def clamp(self):
+        # NORMAL, FCWS and MOIS are mutually exclusive (old settings may have both)
+        if self.fcws_enabled and self.mois_enabled:
+            self.mois_enabled = False
         self.coverage_trim_pct = max(0.0, min(float(self.coverage_trim_pct), 10.0))
         self.max_objects = max(1, min(int(self.max_objects), MAX_TRACKED_OBJ))
         self.ghost_window = max(1, int(self.ghost_window))
@@ -117,6 +125,25 @@ def in_fcws_zone(lateral, range_m, config):
 
 def in_mois_zone(lateral, range_m, config):
     return abs(lateral) <= config.mois_half_width_m and 0.0 <= range_m <= config.mois_length_m
+
+
+def active_mode(config):
+    """'fcws', 'mois' or 'normal' - exactly one is active."""
+    if config.fcws_enabled:
+        return 'fcws'
+    if config.mois_enabled:
+        return 'mois'
+    return 'normal'
+
+
+def in_limit(lateral, range_m, config):
+    """Inside the active mode's detection area."""
+    mode = active_mode(config)
+    if mode == 'fcws':
+        return in_fcws_zone(lateral, range_m, config)
+    if mode == 'mois':
+        return in_mois_zone(lateral, range_m, config)
+    return abs(lateral) <= config.normal_half_width_m and 0.0 <= range_m <= config.normal_max_range_m
 
 
 def azimuth_deg(lateral, range_m):
@@ -221,6 +248,7 @@ class SceneModel:
         self.points = []
         self.tracks = []
         self.objects = []       # the tracks shown: filtered, closest first, limited
+        self.outside = []       # tracks that pass the filters but lie outside the limit
         self.ego_mps = 0.0
         self.ego_known = False
         self.ego_source = None
@@ -250,6 +278,12 @@ class SceneModel:
         self.coverage.reset()
         self.furthest_real = None
         self.history.clear()
+
+    def reset(self):
+        """Clean the entire map: accumulated state and the current frame."""
+        self.reset_coverage()
+        self.points, self.tracks, self.objects, self.outside = [], [], [], []
+        self._track_age = {}
 
     def update(self, frame):
         frame = frame or {}
@@ -344,6 +378,7 @@ class SceneModel:
             point['ghost_reasons'] = reasons
             point['in_fcws'] = in_fcws_zone(point['lateral'], point['range'], config)
             point['in_mois'] = in_mois_zone(point['lateral'], point['range'], config)
+            point['in_limit'] = in_limit(point['lateral'], point['range'], config)
             point['visible'] = self._passes(point) and (config.show_ghosts or not point['ghost'])
 
             # "Real" means not a ghost and inside the coverage map: returns at
@@ -362,13 +397,16 @@ class SceneModel:
                               and track['age'] < config.ghost_min_frames)
             track['in_fcws'] = in_fcws_zone(track['lateral'], track['range'], config)
             track['in_mois'] = in_mois_zone(track['lateral'], track['range'], config)
+            track['in_limit'] = in_limit(track['lateral'], track['range'], config)
 
         candidates = sorted(
             (t for t in self.tracks
              if self._passes(t) and (config.show_ghosts or not t['ghost'])),
             key=lambda t: t['radial'])
         limit = 1 if config.closest_only else config.max_objects
-        self.objects = candidates[:limit]
+        # Only objects inside the active limit are detected objects
+        self.objects = [t for t in candidates if t['in_limit']][:limit]
+        self.outside = [t for t in candidates if not t['in_limit']]
         shown = {id(t) for t in self.objects}
         for track in self.tracks:
             track['visible'] = id(track) in shown
@@ -388,10 +426,12 @@ class SceneModel:
                 'long_min': min(longs), 'long_max': max(longs)}
 
     def counts(self):
+        points = [p for p in self.points if p.get('in_limit', True)]
+        tracks = [t for t in self.tracks if t.get('in_limit', True)]
         return {
-            'moving_points': sum(p['moving'] for p in self.points),
-            'static_points': sum(not p['moving'] for p in self.points),
-            'moving_tracks': sum(t['moving'] for t in self.tracks),
-            'static_tracks': sum(not t['moving'] for t in self.tracks),
-            'ghost_points': sum(p.get('ghost', False) for p in self.points),
+            'moving_points': sum(p['moving'] for p in points),
+            'static_points': sum(not p['moving'] for p in points),
+            'moving_tracks': sum(t['moving'] for t in tracks),
+            'static_tracks': sum(not t['moving'] for t in tracks),
+            'ghost_points': sum(p.get('ghost', False) for p in points),
         }
