@@ -114,6 +114,16 @@ Check the bus quickly without the UI:
     Settings
   - FCWS: the corridor
   - MOIS: the zone
+- **Frame stitching** (`stitcher.py`, STITCH chip, default on; tune it under
+  Settings > Frame stitching). It keeps one object per target across frames:
+  - merges same-frame tracks within 0.8 m that move alike
+  - when the radar re-reports a target under a new ID within 1.0 m, the
+    object keeps its ID
+  - coasts a missed object for up to 10 frames, drawn faded and labelled
+    "coasting"
+  - labels show the radar's IDs as "(radar 4,9)"
+
+  It has not been tested live yet: the radar was silent on 2026-12-17.
 - **RESET MAP** calls `scene.reset()`. It clears points, tracks, objects,
   coverage, track ages, tables and the object card.
 - **Axis signs:** Orion's azimuth is positive to the **left**. The visualizer

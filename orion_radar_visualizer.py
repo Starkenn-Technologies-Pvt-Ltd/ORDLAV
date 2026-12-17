@@ -745,8 +745,10 @@ class RadarPlotWidget(QWidget):
                 continue
             centre = QPointF(self.to_pixel_x(lateral), self.to_pixel_y(range_m))
             colour = self.c('track' if obj['moving'] else 'track_static')
-            if obj.get('ghost'):
-                colour.setAlpha(150)
+            if obj.get('ghost') or obj.get('coasting'):
+                # Coasting: stitched object the radar missed this frame, kept
+                # at its predicted position (Settings > Frame stitching).
+                colour.setAlpha(150 if obj.get('ghost') else 110)
 
             in_zone = ((config.fcws_enabled and obj.get('in_fcws'))
                        or (config.mois_enabled and obj.get('in_mois')))
@@ -771,6 +773,10 @@ class RadarPlotWidget(QWidget):
             state = "MOVING" if obj['moving'] else "STATIC"
             ttc = f"  TTC {obj['ttc']:.1f} s" if obj['ttc'] is not None else ""
             ghost = "  ghost" if obj.get('ghost') else ""
+            ghost += "  coasting" if obj.get('coasting') else ""
+            radar_ids = obj.get('fw_ids') or []
+            if config.stitch_enabled and radar_ids and radar_ids != [obj['id']]:
+                ghost += "  (radar " + ",".join(str(i) for i in radar_ids) + ")"
             label = f"ID {track_id} {state}  {range_m:.1f} m  {obj['ground_speed']:.1f} m/s{ttc}{ghost}"
             self._draw_label(painter, label, centre.x() + 13, centre.y() - 20, colour)
 
@@ -1350,6 +1356,8 @@ class ControlCard(QFrame):
             'show_static': chip("STEADY", "Show static objects"),
             'show_moving': chip("MOVING", "Show moving objects"),
             'closest_only': chip("CLOSEST ONLY", "Show only the closest object"),
+            'stitch_enabled': chip("STITCH", "Frame stitching: keep one object per target across frames "
+                                             "(merge duplicate tracks, bridge radar ID changes, coast short dropouts)"),
         }
         for key, button in self.toggles.items():
             button.setChecked(getattr(config, key))
@@ -1555,6 +1563,25 @@ class SettingsDialog(QDialog):
         form.addRow(note)
         root.addWidget(zones)
 
+        stitch = QGroupBox("Frame stitching")
+        form = QFormLayout()
+        stitch.setLayout(form)
+        self.stitch_on = QCheckBox("One object per target across frames")
+        self.stitch_on.setChecked(c.stitch_enabled)
+        self.stitch_gate = spin(c.stitch_gate_m, 0.1, 5.0)
+        self.stitch_merge = spin(c.stitch_merge_m, 0.0, 3.0)
+        self.stitch_coast = ispin(c.stitch_coast_frames, 0, 50, " frames")
+        form.addRow(self.stitch_on)
+        form.addRow("Re-link a lost object within", self.stitch_gate)
+        form.addRow("Merge same-frame tracks closer than", self.stitch_merge)
+        form.addRow("Keep a missed object for", self.stitch_coast)
+        note = QLabel("A new radar track ID inside the gate of an object lost in the last frames "
+                      "keeps that object's ID. Coasting objects are drawn faded. 12.5 frames = 1 s.")
+        note.setWordWrap(True)
+        note.setObjectName("caption")
+        form.addRow(note)
+        root.addWidget(stitch)
+
         coverage = QGroupBox("Area covered")
         form = QFormLayout()
         coverage.setLayout(form)
@@ -1622,6 +1649,10 @@ class SettingsDialog(QDialog):
         c.normal_max_range_m = self.normal_range.value()
         c.normal_half_width_m = self.normal_half.value()
         c.coverage_trim_pct = self.coverage_trim.value()
+        c.stitch_enabled = self.stitch_on.isChecked()
+        c.stitch_gate_m = self.stitch_gate.value()
+        c.stitch_merge_m = self.stitch_merge.value()
+        c.stitch_coast_frames = self.stitch_coast.value()
         c.clamp()
         self.accept()
 

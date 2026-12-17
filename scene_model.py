@@ -21,6 +21,8 @@ import math
 from collections import deque
 from dataclasses import dataclass, fields
 
+from stitcher import Stitcher
+
 # Residual speed above which a detection counts as moving. One Doppler bin on
 # the bench unit is about 0.13 m/s, so this sits well clear of quantisation.
 MOVING_THRESHOLD_MPS = 0.6
@@ -76,6 +78,16 @@ class SceneConfig:
     # so a few stray returns cannot stretch it. 0 = every detection counts.
     coverage_trim_pct: float = 1.0
 
+    # Frame stitching (stitcher.py): one object per real target across frames.
+    # Same-frame tracks closer than stitch_merge_m that move alike become one;
+    # a target the radar loses and re-reports under a new ID within
+    # stitch_gate_m keeps its object; unmatched objects coast up to
+    # stitch_coast_frames frames before they are dropped.
+    stitch_enabled: bool = True
+    stitch_gate_m: float = 1.0
+    stitch_merge_m: float = 0.8
+    stitch_coast_frames: int = 10
+
     def clamp(self):
         # NORMAL, FCWS and MOIS are mutually exclusive (old settings may have both)
         if self.fcws_enabled and self.mois_enabled:
@@ -84,6 +96,9 @@ class SceneConfig:
         self.max_objects = max(1, min(int(self.max_objects), MAX_TRACKED_OBJ))
         self.ghost_window = max(1, int(self.ghost_window))
         self.ghost_min_frames = max(1, min(int(self.ghost_min_frames), self.ghost_window))
+        self.stitch_gate_m = max(0.1, min(float(self.stitch_gate_m), 5.0))
+        self.stitch_merge_m = max(0.0, min(float(self.stitch_merge_m), 3.0))
+        self.stitch_coast_frames = max(0, min(int(self.stitch_coast_frames), 50))
         return self
 
     def as_dict(self):
@@ -253,9 +268,18 @@ class SceneModel:
         self.ego_known = False
         self.ego_source = None
         self._track_age = {}
+        self.raw_tracks = []    # the radar's own tracks, before stitching
+        self.stitcher = self._make_stitcher()
         # Furthest detection that is not a ghost, since the last reset:
         # (radial m, azimuth deg, lateral, range) or None
         self.furthest_real = None
+
+    STITCH_FIELDS = ('stitch_enabled', 'stitch_gate_m', 'stitch_merge_m', 'stitch_coast_frames')
+
+    def _make_stitcher(self):
+        c = self.config
+        return Stitcher(gate_m=c.stitch_gate_m, merge_m=c.stitch_merge_m,
+                        coast_frames=c.stitch_coast_frames)
 
     GHOST_FIELDS = ('ghost_untracked', 'ghost_track_radius_m', 'ghost_short_lived',
                     'ghost_min_frames', 'ghost_window')
@@ -266,6 +290,8 @@ class SceneModel:
         # New ghost rules redefine "real": restart the furthest-detection record
         if any(old[name] != getattr(self.config, name) for name in self.GHOST_FIELDS):
             self.furthest_real = None
+        if any(old[name] != getattr(self.config, name) for name in self.STITCH_FIELDS):
+            self.stitcher = self._make_stitcher()
         self._classify()
 
     def coverage_extent(self):
@@ -283,7 +309,9 @@ class SceneModel:
         """Clean the entire map: accumulated state and the current frame."""
         self.reset_coverage()
         self.points, self.tracks, self.objects, self.outside = [], [], [], []
+        self.raw_tracks = []
         self._track_age = {}
+        self.stitcher.reset()
 
     def update(self, frame):
         frame = frame or {}
@@ -316,41 +344,55 @@ class SceneModel:
             })
             self.coverage.add(radial, az)
 
-        self.tracks = []
+        measured = []
         for track in raw_tracks:
             try:
-                lateral = float(track.get('T_X', 0.0))
-                range_m = float(track.get('T_Y', 0.0))
-                v_lat = float(track.get('T_Vx', 0.0) or 0.0)
-                v_rng = float(track.get('T_Vy', 0.0) or 0.0)
+                measured.append({
+                    'lateral': float(track.get('T_X', 0.0)),
+                    'range': float(track.get('T_Y', 0.0)),
+                    'v_lateral': float(track.get('T_Vx', 0.0) or 0.0),
+                    'v_range': float(track.get('T_Vy', 0.0) or 0.0),
+                    'id': track.get('T_ID'),
+                    'size_x': float(track.get('T_SX', 0.0) or 0.0),
+                    'size_y': float(track.get('T_SY', 0.0) or 0.0),
+                })
             except (TypeError, ValueError):
                 continue
-            ground, moving = classify_track(v_lat, v_rng, self.ego_mps)
-            self.tracks.append({
-                'lateral': lateral, 'range': range_m,
-                'radial': math.hypot(lateral, range_m),
-                'azimuth': azimuth_deg(lateral, range_m),
-                'v_lateral': v_lat, 'v_range': v_rng,
-                'ground_speed': ground, 'moving': moving,
-                'ttc': time_to_collision(range_m, v_rng),
-                'id': track.get('T_ID'),
-                'size_x': float(track.get('T_SX', 0.0) or 0.0),
-                'size_y': float(track.get('T_SY', 0.0) or 0.0),
-            })
 
-        # Consecutive frames each track identity has been present
+        # Consecutive frames each radar track identity has been present
         ages = {}
-        for track in self.tracks:
-            key = track['id']
+        for m in measured:
+            key = m['id']
             if key is not None:
                 ages[key] = self._track_age.get(key, 0) + 1
-                track['age'] = ages[key]
+                m['age'] = ages[key]
             else:
-                track['age'] = 1
+                m['age'] = 1
         self._track_age = ages
+        self.raw_tracks = [self._track_dict(m) for m in measured]
+
+        if self.config.stitch_enabled:
+            self.tracks = [self._track_dict(m) for m in self.stitcher.update(measured)]
+        else:
+            self.tracks = self.raw_tracks
 
         self.history.append(self.points)
         self._classify()
+
+    def _track_dict(self, m):
+        ground, moving = classify_track(m['v_lateral'], m['v_range'], self.ego_mps)
+        return {
+            'lateral': m['lateral'], 'range': m['range'],
+            'radial': math.hypot(m['lateral'], m['range']),
+            'azimuth': azimuth_deg(m['lateral'], m['range']),
+            'v_lateral': m['v_lateral'], 'v_range': m['v_range'],
+            'ground_speed': ground, 'moving': moving,
+            'ttc': time_to_collision(m['range'], m['v_range']),
+            'id': m['id'], 'size_x': m['size_x'], 'size_y': m['size_y'],
+            'age': m['age'],
+            'fw_ids': m.get('fw_ids', [m['id']] if m['id'] is not None else []),
+            'coasting': m.get('coasting', False),
+        }
 
     # ── Ghosts, zones and the visible selection ────────────────────────────
 
