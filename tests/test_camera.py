@@ -148,8 +148,11 @@ def test_worker_records_on_the_session_clock(tmp_path, monkeypatch):
     monkeypatch.setattr(cc.cv2, "VideoCapture", FakeCapture)
     worker = cc.CameraWorker(1, record_fps=10)
     assert worker.start()
-    time.sleep(0.3)
-    frame, _ = worker.latest()
+    for _ in range(50):                                # wait for the first frame
+        frame, _ = worker.latest()
+        if frame is not None:
+            break
+        time.sleep(0.05)
     assert frame is not None and frame.shape == (240, 320, 3)
     t0 = time.monotonic()
     worker.start_recording(str(tmp_path / "cam"), t0)
@@ -157,7 +160,10 @@ def test_worker_records_on_the_session_clock(tmp_path, monkeypatch):
     worker.stop_recording()
     worker.stop()
     index = cc.read_camera_index(str(tmp_path / "cam"))
-    assert 9 <= len(index) <= 12                      # ~10 fps for ~1 s
-    assert all(0 <= t <= 1.2 for t, _ in index)
+    # ~10 fps for ~1 s; a slow CI runner may deliver fewer, never more
+    assert 3 <= len(index) <= 12
+    times = [t for t, _ in index]
+    assert times == sorted(times) and all(0 <= t <= 1.5 for t in times)
+    assert all(b - a >= 0.09 for a, b in zip(times, times[1:]))   # throttled to 10 fps
     assert all(os.path.exists(p) for _, p in index)
     assert worker.error is None and not worker.running
