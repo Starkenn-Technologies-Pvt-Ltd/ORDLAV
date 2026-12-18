@@ -143,8 +143,11 @@ def log(text):
 
 
 def show_error(title, text):
-    """Message box if Qt can start, else just the log."""
+    """Message box in the windowed exe (no console), else just the log: a
+    modal box would hang a console or CI run with nobody to click it."""
     log("%s: %s" % (title, text))
+    if sys.stdout is not None:
+        return
     try:
         from PyQt5.QtWidgets import QApplication, QMessageBox
         app = QApplication.instance() or QApplication(sys.argv[:1])  # noqa: F841
@@ -298,11 +301,12 @@ def main(argv=None):
     if args.mode == "visualizer" or args.play:
         return run_visualizer(args)
 
+    if args.firmware == "orion" and args.source and not args.source.startswith("kvaser"):
+        # Replay logs and other sources are read by the legacy processor
+        log("--source %s: using the legacy frame processor" % args.source)
+        args.firmware = "legacy"
+
     if args.firmware == "orion":
-        if args.source and not args.source.startswith("kvaser"):
-            show_error("ORDLAV", "Orion firmware is read from the Kvaser only; "
-                                 "use --firmware legacy for --source %s" % args.source)
-            return 2
         stop = threading.Event()
         try:
             status = start_orion_bridge(args, stop)
