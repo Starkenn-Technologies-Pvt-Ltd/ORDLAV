@@ -47,6 +47,7 @@ a = Analysis(
         'session_recorder',
         'object_tracker',
         'stitcher',
+        'ego_estimator',
         'camera_capture',
         'camera_overlay',
         'camera_panel',

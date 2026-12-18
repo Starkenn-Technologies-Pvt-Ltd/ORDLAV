@@ -24,7 +24,7 @@ from PyQt5.QtCore import (QPointF, QRectF, QSettings, Qt, QThread, QTimer,
                           pyqtSignal)
 from PyQt5.QtGui import (QBrush, QColor, QFont, QFontMetrics, QPainter,
                          QPainterPath, QPen, QPixmap, QPolygonF)
-from PyQt5.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QColorDialog, QDialog,
+from PyQt5.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QColorDialog, QComboBox, QDialog,
                              QDialogButtonBox, QDoubleSpinBox, QFormLayout,
                              QFrame, QGroupBox, QHBoxLayout, QHeaderView,
                              QLabel, QMainWindow, QPushButton, QScrollArea,
@@ -833,6 +833,13 @@ class RadarPlotWidget(QWidget):
     DEFAULT_WIDTH_M = 1.8
     STATIONARY_SPEED_MPS = 0.6
 
+    def _ego(self):
+        """Ego speed in m/s: the scene's (CAN or radar estimate), else the
+        frame's, else None."""
+        if self.scene is not None and self.scene.ego_known:
+            return self.scene.ego_mps
+        return self.ego_speed_mps
+
     def object_heading(self, v_long, v_lat):
         """Heading in radians, 0 = directly away from ego, measured toward +lateral.
 
@@ -843,8 +850,9 @@ class RadarPlotWidget(QWidget):
         whether it came from absolute or relative motion - the caller labels it,
         because neither is a measured orientation.
         """
-        if self.ego_speed_mps is not None:
-            absolute_long = v_long + self.ego_speed_mps
+        ego = self._ego()
+        if ego is not None:
+            absolute_long = v_long + ego
             basis = "abs"
         else:
             absolute_long, basis = v_long, "rel"
@@ -858,9 +866,10 @@ class RadarPlotWidget(QWidget):
 
     def dynamic_property(self, v_long, v_lat):
         """moving / stationary, derived from motion over the ground."""
-        if self.ego_speed_mps is None:
+        ego = self._ego()
+        if ego is None:
             return "unknown"
-        speed = math.hypot(v_long + self.ego_speed_mps, v_lat)
+        speed = math.hypot(v_long + ego, v_lat)
         return "stationary" if speed < self.STATIONARY_SPEED_MPS else "moving"
 
     def _draw_oriented_box(self, painter, centre, length_m, width_m, heading,
@@ -1578,16 +1587,46 @@ class SettingsDialog(QDialog):
         self.stitch_gate = spin(c.stitch_gate_m, 0.1, 5.0)
         self.stitch_merge = spin(c.stitch_merge_m, 0.0, 3.0)
         self.stitch_coast = ispin(c.stitch_coast_frames, 0, 50, " frames")
+        self.stitch_len = spin(c.stitch_vehicle_length_m, 0.0, 10.0)
+        self.stitch_wid = spin(c.stitch_vehicle_width_m, 0.0, 3.0)
         form.addRow(self.stitch_on)
         form.addRow("Re-link a lost object within", self.stitch_gate)
         form.addRow("Merge same-frame tracks closer than", self.stitch_merge)
         form.addRow("Keep a missed object for", self.stitch_coast)
+        form.addRow("One vehicle: length", self.stitch_len)
+        form.addRow("One vehicle: width", self.stitch_wid)
         note = QLabel("A new radar track ID inside the gate of an object lost in the last frames "
-                      "keeps that object's ID. Coasting objects are drawn faded. 12.5 frames = 1 s.")
+                      "keeps that object's ID. Coasting objects are drawn faded. 12.5 frames = 1 s. "
+                      "Moving tracks (over 1.5 m/s relative) inside one vehicle box that move alike "
+                      "are one object; 0 turns the box off.")
         note.setWordWrap(True)
         note.setObjectName("caption")
         form.addRow(note)
         root.addWidget(stitch)
+
+        mount = QGroupBox("Radar mounting and speed")
+        form = QFormLayout()
+        mount.setLayout(form)
+        self.az_offset = spin(c.azimuth_offset_deg, -30.0, 30.0, step=0.5, decimals=1, suffix=" deg")
+        self.in_path = spin(c.in_path_half_width_m, 0.0, 10.0)
+        self.vmax = spin(c.vmax_mps, 0.0, 100.0, step=0.01, decimals=2, suffix=" m/s")
+        self.ego_mode = QComboBox()
+        self.ego_mode.addItems(["CAN (CCVS) if present, else estimate from radar",
+                                "Always estimate from radar",
+                                "CAN (CCVS) only"])
+        self.ego_mode.setCurrentIndex(c.ego_mode)
+        form.addRow("Azimuth correction (+ = right)", self.az_offset)
+        form.addRow("In-path half-width (listed first)", self.in_path)
+        form.addRow("Radar Doppler limit", self.vmax)
+        form.addRow("Ego speed", self.ego_mode)
+        note = QLabel("Azimuth correction: if a target straight ahead shows left of centre, enter a "
+                      "positive value. Doppler limit: 15.17 m/s (54.6 km/h) for Orion v0.5; relative "
+                      "speeds beyond it wrap. The radar estimate takes ego speed from parked cars, "
+                      "poles and the road edge, so no vehicle CAN is needed.")
+        note.setWordWrap(True)
+        note.setObjectName("caption")
+        form.addRow(note)
+        root.addWidget(mount)
 
         coverage = QGroupBox("Area covered")
         form = QFormLayout()
@@ -1660,6 +1699,12 @@ class SettingsDialog(QDialog):
         c.stitch_gate_m = self.stitch_gate.value()
         c.stitch_merge_m = self.stitch_merge.value()
         c.stitch_coast_frames = self.stitch_coast.value()
+        c.stitch_vehicle_length_m = self.stitch_len.value()
+        c.stitch_vehicle_width_m = self.stitch_wid.value()
+        c.azimuth_offset_deg = self.az_offset.value()
+        c.in_path_half_width_m = self.in_path.value()
+        c.vmax_mps = self.vmax.value()
+        c.ego_mode = self.ego_mode.currentIndex()
         c.clamp()
         self.accept()
 
@@ -2308,6 +2353,10 @@ class RadarVisualizerMainWindow(QMainWindow):
             print(f"Error updating display: {e}")
 
     def _update_ego_speed(self, json_data):
+        if self.scene is not None and self.scene.ego_known:
+            self.ego_speed_label.setText(f"{self.scene.ego_mps * 3.6:.1f}")
+            self.speed_caption.setText(f"EGO SPEED km/h · {self.scene.ego_source}")
+            return
         try:
             # The signal is m/s (DBC Vehicle_Data_Speed); shown as km/h
             speed_mps = float((json_data.get('ego_speed') or {}).get('ego_speed'))

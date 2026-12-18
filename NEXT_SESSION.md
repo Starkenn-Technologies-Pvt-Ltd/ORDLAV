@@ -242,6 +242,49 @@ Runtime parameters as read back:
 - Points at 7.1 m and 10.6 m are probably multipath from the glass room and
   thin ply walls. Not verified.
 
+## First road drive (2026-12-18) and the visualizer fixes
+
+Reported from the drive (no recording was made): cars ahead going our way
+were missed in NORMAL, FCWS and MOIS; a fast car showed as 5-6 objects;
+parked cars showed as moving. Causes found in the code (not yet confirmed
+with road data):
+
+- **Doppler wrap.** Orion v0.5 (MRR120 chirp, 65 us, 128 chirps) measures
+  relative speed only within +-15.17 m/s (+-54.6 km/h). Faster relative
+  speeds wrap: a parked car passed at 60 km/h reads +13.7 m/s (receding).
+  Orion uses one chirp type for Doppler; the second one (for disambiguation)
+  is unused. Real fix is in firmware (patch, not done).
+- **No ego speed.** The radar only gets it from CCVS on its CAN bus; with
+  only the Kvaser attached it assumes standstill.
+- **Object list was closest-first, limit 5**, so kerb clutter pushed the car
+  ahead out; and the +-10.5 deg azimuth error seen on the bench moves a car
+  at 30 m about 5.6 m sideways, out of the FCWS corridor.
+- **One car = several tracks**: the firmware clusters within 1.5 m only; the
+  car is 4-5 m long.
+
+Visualizer changes (Settings -> "Radar mounting and speed", "Frame stitching"):
+- `ego_estimator.py`: ego speed from the radar's stationary returns, wrap-aware
+  (works above 54.6 km/h), continuity from rest. Ego mode: CAN if present
+  else estimate (default) / always estimate / CAN only. The speed box caption
+  shows the source ("radar estimate").
+- Point and track static/moving tests compare modulo the Doppler limit
+  (`vmax_mps`, default 15.17; 0 = off).
+- `azimuth_offset_deg` rotates every point and track (+ = right). Default 0;
+  set it per vehicle mounting (bench unit looked like +10.5).
+- Objects are listed in-path first (`in_path_half_width_m` 1.75), then closest.
+- Stitcher: velocity from the object's own positions (not the radar's
+  Doppler velocity); young objects searched along the range as far as a
+  40 m/s target could move; moving tracks (>1.5 m/s) inside one vehicle box
+  (4.5 m x 1.5 m) that move alike are one object; duplicates on one vehicle
+  are folded into the older ID. Static targets on a bench are not boxed.
+- `tests/test_road.py`: simulated 60 km/h drive. With fixes: ego 60.0 km/h,
+  oncoming car 1 ID (radar gave 24), car ahead listed first every frame,
+  parked cars static 881/881. Old behaviour on the same drive: 15 IDs, car
+  ahead never first, parked static 0/12.
+- Bench captures unchanged (retest2 15 -> 11 IDs etc.), ego estimate 0.0.
+
+Next: record the next drive (RECORD + camera) and check these on real data.
+
 ## Open items (do only when asked)
 
 1. Live test of the new NORMAL/FCWS/MOIS visualizer modes on real radar data.

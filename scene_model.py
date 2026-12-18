@@ -21,6 +21,7 @@ import math
 from collections import deque
 from dataclasses import dataclass, fields
 
+from ego_estimator import EgoEstimator, ORION_VMAX_MPS, wrap
 from stitcher import Stitcher
 
 # Residual speed above which a detection counts as moving. One Doppler bin on
@@ -56,7 +57,22 @@ class SceneConfig:
     show_static: bool = True
     show_moving: bool = True
     closest_only: bool = False
-    max_objects: int = 5               # 1 .. MAX_TRACKED_OBJ, closest first
+    max_objects: int = 5               # 1 .. MAX_TRACKED_OBJ, in-path first, then closest
+    # Objects within this distance of the radar's centre line are "in path"
+    # and listed before anything at the roadside, however close that is.
+    in_path_half_width_m: float = 1.75
+
+    # Radar mounting and Doppler
+    # Added to every reported azimuth (deg, + = turn targets to the right).
+    # Use it when a target straight ahead shows off-centre.
+    azimuth_offset_deg: float = 0.0
+    # Unambiguous relative speed of the radar's chirp (m/s); Doppler beyond it
+    # wraps. 15.17 for Orion v0.5. 0 = treat Doppler as never wrapping.
+    vmax_mps: float = ORION_VMAX_MPS
+    # Ego speed: 0 = CAN (CCVS) when the frame has it, else estimated from
+    # the radar's stationary returns; 1 = always the radar estimate;
+    # 2 = CAN only.
+    ego_mode: int = 0
 
     # Visualizer modes and their zones. Defaults for FCWS follow the v2
     # firmware corridor (+-1.75 m, 0.5-80 m). The MOIS zone is a placeholder:
@@ -87,6 +103,10 @@ class SceneConfig:
     stitch_gate_m: float = 1.0
     stitch_merge_m: float = 0.8
     stitch_coast_frames: int = 10
+    # A vehicle reflects from several places along its length; tracks whose
+    # centres sit within this box of each other, moving alike, are one object.
+    stitch_vehicle_length_m: float = 4.5
+    stitch_vehicle_width_m: float = 1.5
 
     def clamp(self):
         # NORMAL, FCWS and MOIS are mutually exclusive (old settings may have both)
@@ -99,6 +119,12 @@ class SceneConfig:
         self.stitch_gate_m = max(0.1, min(float(self.stitch_gate_m), 5.0))
         self.stitch_merge_m = max(0.0, min(float(self.stitch_merge_m), 3.0))
         self.stitch_coast_frames = max(0, min(int(self.stitch_coast_frames), 50))
+        self.stitch_vehicle_length_m = max(0.0, min(float(self.stitch_vehicle_length_m), 10.0))
+        self.stitch_vehicle_width_m = max(0.0, min(float(self.stitch_vehicle_width_m), 3.0))
+        self.in_path_half_width_m = max(0.0, min(float(self.in_path_half_width_m), 10.0))
+        self.azimuth_offset_deg = max(-30.0, min(float(self.azimuth_offset_deg), 30.0))
+        self.vmax_mps = max(0.0, min(float(self.vmax_mps), 100.0))
+        self.ego_mode = int(self.ego_mode) if int(self.ego_mode) in (0, 1, 2) else 0
         return self
 
     def as_dict(self):
@@ -166,15 +192,26 @@ def azimuth_deg(lateral, range_m):
     return math.degrees(math.atan2(lateral, range_m))
 
 
-def classify_point(lateral, range_m, doppler, ego_mps):
+def classify_point(lateral, range_m, doppler, ego_mps, vmax_mps=0.0):
     """(residual_mps, moving) for one detection.
 
     residual is the Doppler left after removing what a stationary object
-    would show; its sign keeps the closing (<0) / opening (>0) sense.
+    would show; its sign keeps the closing (<0) / opening (>0) sense. With
+    vmax_mps set, the comparison is made modulo the radar's Doppler wrap, so
+    a parked car passed above the radar's speed limit still counts as static.
     """
     expected = -ego_mps * math.cos(math.atan2(lateral, range_m))
-    residual = doppler - expected
+    residual = wrap(doppler - expected, vmax_mps)
     return residual, abs(residual) > MOVING_THRESHOLD_MPS
+
+
+def rotate(lateral, range_m, offset_deg):
+    """Turn a position (or velocity) by offset_deg, + to the right."""
+    if not offset_deg:
+        return lateral, range_m
+    o = math.radians(offset_deg)
+    c, s = math.cos(o), math.sin(o)
+    return lateral * c + range_m * s, -lateral * s + range_m * c
 
 
 def classify_track(v_lateral, v_range, ego_mps):
@@ -267,6 +304,9 @@ class SceneModel:
         self.ego_mps = 0.0
         self.ego_known = False
         self.ego_source = None
+        self.ego_can = None          # last CAN (CCVS) speed, m/s
+        self.ego_estimate = None     # last radar estimate, m/s
+        self.ego_estimator = EgoEstimator(vmax_mps=self.config.vmax_mps)
         self._track_age = {}
         self.raw_tracks = []    # the radar's own tracks, before stitching
         self.stitcher = self._make_stitcher()
@@ -274,12 +314,16 @@ class SceneModel:
         # (radial m, azimuth deg, lateral, range) or None
         self.furthest_real = None
 
-    STITCH_FIELDS = ('stitch_enabled', 'stitch_gate_m', 'stitch_merge_m', 'stitch_coast_frames')
+    STITCH_FIELDS = ('stitch_enabled', 'stitch_gate_m', 'stitch_merge_m', 'stitch_coast_frames',
+                     'stitch_vehicle_length_m', 'stitch_vehicle_width_m', 'vmax_mps')
 
     def _make_stitcher(self):
         c = self.config
         return Stitcher(gate_m=c.stitch_gate_m, merge_m=c.stitch_merge_m,
-                        coast_frames=c.stitch_coast_frames)
+                        coast_frames=c.stitch_coast_frames,
+                        vehicle_length_m=c.stitch_vehicle_length_m,
+                        vehicle_width_m=c.stitch_vehicle_width_m,
+                        vmax_mps=c.vmax_mps)
 
     GHOST_FIELDS = ('ghost_untracked', 'ghost_track_radius_m', 'ghost_short_lived',
                     'ghost_min_frames', 'ghost_window')
@@ -292,6 +336,8 @@ class SceneModel:
             self.furthest_real = None
         if any(old[name] != getattr(self.config, name) for name in self.STITCH_FIELDS):
             self.stitcher = self._make_stitcher()
+        if old['vmax_mps'] != self.config.vmax_mps:
+            self.ego_estimator = EgoEstimator(vmax_mps=self.config.vmax_mps)
         self._classify()
 
     def coverage_extent(self):
@@ -312,21 +358,23 @@ class SceneModel:
         self.raw_tracks = []
         self._track_age = {}
         self.stitcher.reset()
+        self.ego_estimator.reset()
+        self.ego_estimate = None
 
     def update(self, frame):
         frame = frame or {}
+        config = self.config
         ego = frame.get('ego_speed') or {}
         try:
-            self.ego_mps = float(ego.get('ego_speed'))
-            self.ego_known = True
-            self.ego_source = ego.get('source')
+            self.ego_can = float(ego.get('ego_speed'))
+            can_source = ego.get('source') or 'CAN'
         except (TypeError, ValueError):
-            self.ego_mps, self.ego_known, self.ego_source = 0.0, False, None
+            self.ego_can, can_source = None, None
 
         raw_points = ((frame.get('Point_cloud') or {}).get('Detect_Points') or [])
         raw_tracks = ((frame.get('Tracked_obj') or {}).get('Track_Objects') or [])
 
-        self.points = []
+        parsed = []
         for point in raw_points:
             try:
                 lateral = float(point.get('D_X', 0.0))
@@ -334,24 +382,45 @@ class SceneModel:
                 doppler = float(point.get('Doppler', 0.0) or 0.0)
             except (TypeError, ValueError):
                 continue
-            residual, moving = classify_point(lateral, range_m, doppler, self.ego_mps)
+            lateral, range_m = rotate(lateral, range_m, config.azimuth_offset_deg)
+            parsed.append((lateral, range_m, doppler, point.get('Peak')))
+
+        # The estimate runs every frame so it is ready the moment CAN drops out.
+        # The fit is about angles, not the offset: rotated positions are fine.
+        if config.ego_mode != 2:
+            self.ego_estimate = self.ego_estimator.update(
+                [(lat, rng, dop) for lat, rng, dop, _ in parsed])
+        if config.ego_mode != 1 and self.ego_can is not None:
+            self.ego_mps, self.ego_known, self.ego_source = self.ego_can, True, can_source
+        elif config.ego_mode != 2 and self.ego_estimate is not None:
+            self.ego_mps, self.ego_known, self.ego_source = self.ego_estimate, True, 'radar estimate'
+        else:
+            self.ego_mps, self.ego_known, self.ego_source = 0.0, False, None
+
+        self.points = []
+        for lateral, range_m, doppler, peak in parsed:
+            residual, moving = classify_point(lateral, range_m, doppler, self.ego_mps,
+                                              config.vmax_mps)
             radial = math.hypot(lateral, range_m)
             az = azimuth_deg(lateral, range_m)
             self.points.append({
                 'lateral': lateral, 'range': range_m, 'radial': radial,
                 'azimuth': az, 'doppler': doppler, 'residual': residual,
-                'moving': moving, 'peak': point.get('Peak'),
+                'moving': moving, 'peak': peak,
             })
             self.coverage.add(radial, az)
 
         measured = []
         for track in raw_tracks:
             try:
+                lateral, range_m = rotate(float(track.get('T_X', 0.0)),
+                                          float(track.get('T_Y', 0.0)), config.azimuth_offset_deg)
+                v_lateral, v_range = rotate(float(track.get('T_Vx', 0.0) or 0.0),
+                                            float(track.get('T_Vy', 0.0) or 0.0),
+                                            config.azimuth_offset_deg)
                 measured.append({
-                    'lateral': float(track.get('T_X', 0.0)),
-                    'range': float(track.get('T_Y', 0.0)),
-                    'v_lateral': float(track.get('T_Vx', 0.0) or 0.0),
-                    'v_range': float(track.get('T_Vy', 0.0) or 0.0),
+                    'lateral': lateral, 'range': range_m,
+                    'v_lateral': v_lateral, 'v_range': v_range,
                     'id': track.get('T_ID'),
                     'size_x': float(track.get('T_SX', 0.0) or 0.0),
                     'size_y': float(track.get('T_SY', 0.0) or 0.0),
@@ -381,6 +450,17 @@ class SceneModel:
 
     def _track_dict(self, m):
         ground, moving = classify_track(m['v_lateral'], m['v_range'], self.ego_mps)
+        if moving and not m.get('v_measured') and self.config.vmax_mps > 0 and self.ego_known:
+            # The radar's own track velocity comes from Doppler and wraps above
+            # the Doppler limit: a parked car passed at 60 km/h shows as
+            # receding at 13.7 m/s. Compare the radial part modulo the wrap.
+            radial = math.hypot(m['lateral'], m['range'])
+            if radial > 0.5:
+                c = m['range'] / radial
+                v_r = (m['lateral'] * m['v_lateral'] + m['range'] * m['v_range']) / radial
+                if abs(wrap(v_r + self.ego_mps * c, self.config.vmax_mps)) <= MOVING_THRESHOLD_MPS:
+                    moving = False
+                    ground = abs(wrap(v_r + self.ego_mps * c, self.config.vmax_mps))
         return {
             'lateral': m['lateral'], 'range': m['range'],
             'radial': math.hypot(m['lateral'], m['range']),
@@ -440,11 +520,15 @@ class SceneModel:
             track['in_fcws'] = in_fcws_zone(track['lateral'], track['range'], config)
             track['in_mois'] = in_mois_zone(track['lateral'], track['range'], config)
             track['in_limit'] = in_limit(track['lateral'], track['range'], config)
+            track['in_path'] = abs(track['lateral']) <= config.in_path_half_width_m
 
+        # In-path objects first, then the closest: on a road the closest
+        # returns are usually parked cars and the kerb, and a plain
+        # closest-first list pushed the car ahead out of the object limit.
         candidates = sorted(
             (t for t in self.tracks
              if self._passes(t) and (config.show_ghosts or not t['ghost'])),
-            key=lambda t: t['radial'])
+            key=lambda t: (not t['in_path'], t['radial']))
         limit = 1 if config.closest_only else config.max_objects
         # Only objects inside the active limit are detected objects
         self.objects = [t for t in candidates if t['in_limit']][:limit]
