@@ -57,17 +57,6 @@ class Clients:
             return len(self.socks)
 
 
-def serve(clients):
-    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    srv.bind((HOST, PORT))
-    srv.listen(4)
-    while True:
-        conn, addr = srv.accept()
-        print("visualizer connected from %s:%d" % addr, flush=True)
-        clients.add(conn)
-
-
 def to_frame(hdr, points, tracks, all_points):
     pts = []
     for p in points:
@@ -103,44 +92,62 @@ def to_frame(hdr, points, tracks, all_points):
     return frame
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--channel", type=int, default=0)
-    ap.add_argument("--bitrate", type=int, default=500000)
-    ap.add_argument("--all-points", action="store_true", help="also send rejected points")
-    args = ap.parse_args()
-
+def run(channel=0, bitrate=500000, all_points=False, stop=None, log=print):
+    """Read Orion frames from the Kvaser and serve them on localhost:5001
+    until ``stop`` (a threading.Event) is set. Keeps retrying while the
+    adapter or its driver is missing, so a GUI using it can start without
+    hardware. Raises OSError if the port is already taken."""
     import can
+    stop = stop or threading.Event()
     clients = Clients()
-    threading.Thread(target=serve, args=(clients,), daemon=True).start()
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind((HOST, PORT))          # fails here, before any thread starts
+    srv.listen(4)
+
+    def accept():
+        while not stop.is_set():
+            conn, addr = srv.accept()
+            log("visualizer connected from %s:%d" % addr)
+            clients.add(conn)
+    threading.Thread(target=accept, daemon=True).start()
+
     def open_bus():
-        while True:
+        while not stop.is_set():
             try:
-                return can.Bus(interface="kvaser", channel=args.channel, bitrate=args.bitrate)
-            except Exception as ex:  # adapter unplugged: keep trying
-                print("Kvaser open failed (%s), retrying in 2 s" % ex, flush=True)
-                time.sleep(2)
+                return can.Bus(interface="kvaser", channel=channel, bitrate=bitrate)
+            except Exception as ex:  # adapter unplugged or driver missing: keep trying
+                log("Kvaser open failed (%s), retrying in 2 s" % ex)
+                stop.wait(2)
+        return None
+
+    def close(bus):
+        try:
+            bus.shutdown()
+        except Exception:
+            pass
 
     bus = open_bus()
-    print("orion_bridge: Kvaser ch %d -> localhost:%d (%s points)" % (
-        args.channel, PORT, "all" if args.all_points else "accepted"), flush=True)
+    if bus is None:
+        return
+    log("orion_bridge: Kvaser ch %d -> localhost:%d (%s points)" % (
+        channel, PORT, "all" if all_points else "accepted"))
 
     hdr, points, tracks = None, [], []
     n_frames, last_stat, last_keep = 0, time.time(), time.time()
     last_rx = time.time()
     try:
-        while True:
+        while not stop.is_set():
             try:
                 msg = bus.recv(0.2)
             except can.CanError as ex:
                 # USB drop or driver error: close, reopen, carry on serving the visualizer.
-                print("CAN error (%s), reopening Kvaser" % ex, flush=True)
-                try:
-                    bus.shutdown()
-                except Exception:
-                    pass
-                time.sleep(1)
+                log("CAN error (%s), reopening Kvaser" % ex)
+                close(bus)
+                stop.wait(1)
                 bus = open_bus()
+                if bus is None:
+                    return
                 hdr, points, tracks = None, [], []
                 continue
             now = time.time()
@@ -148,19 +155,18 @@ def main():
                 clients.send(json.dumps({"_keepalive": 1}))
                 last_keep = now
             if now - last_stat > 5.0:
-                print("frames %d, clients %d" % (n_frames, clients.count()), flush=True)
+                log("frames %d, clients %d" % (n_frames, clients.count()))
                 last_stat = now
             if msg is not None:
                 last_rx = now
             elif now - last_rx > 3.0:
                 # A handle opened while the adapter was replugged can stay silent
                 # without raising; reopen it.
-                print("no CAN traffic for 3 s, reopening Kvaser", flush=True)
-                try:
-                    bus.shutdown()
-                except Exception:
-                    pass
+                log("no CAN traffic for 3 s, reopening Kvaser")
+                close(bus)
                 bus = open_bus()
+                if bus is None:
+                    return
                 last_rx = time.time()
                 continue
             if msg is None or msg.is_error_frame or msg.is_extended_id:
@@ -169,20 +175,32 @@ def main():
             if mid == om.ID_FRAME_HDR:
                 # The header starts a frame: ship the previous one.
                 if hdr is not None:
-                    clients.send(json.dumps(to_frame(hdr, points, tracks, args.all_points)))
+                    clients.send(json.dumps(to_frame(hdr, points, tracks, all_points)))
                     n_frames += 1
                 hdr, points, tracks = om.decode_frame_hdr(d), [], []
             elif mid == om.ID_POINT:
                 points.append(om.decode_point(d))
             elif mid == om.ID_TRACK:
                 tracks.append(om.decode_track(d))
+    finally:
+        close(bus)
+        try:
+            srv.close()
+        except OSError:
+            pass
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--channel", type=int, default=0)
+    ap.add_argument("--bitrate", type=int, default=500000)
+    ap.add_argument("--all-points", action="store_true", help="also send rejected points")
+    args = ap.parse_args()
+    try:
+        run(args.channel, args.bitrate, args.all_points,
+            log=lambda text: print(text, flush=True))
     except KeyboardInterrupt:
         pass
-    finally:
-        try:
-            bus.shutdown()
-        except Exception:
-            pass
 
 
 if __name__ == "__main__":

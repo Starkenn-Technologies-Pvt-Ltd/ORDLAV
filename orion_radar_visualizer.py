@@ -29,12 +29,19 @@ from PyQt5.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QColorDialog
                              QFrame, QGroupBox, QHBoxLayout, QHeaderView,
                              QLabel, QMainWindow, QPushButton, QScrollArea,
                              QSizePolicy, QSpinBox, QTableWidget,
-                             QTableWidgetItem, QVBoxLayout, QWidget)
+                             QTableWidgetItem, QVBoxLayout, QWidget, QMessageBox)
 
 from ccvs_sender import MAX_SPEED_KMH, CcvsSender
 from scene_model import (MAX_TRACKED_OBJ, SceneConfig, SceneModel, active_mode,
                          classify_track)
-from session_recorder import SessionRecorder, read_session
+from session_recorder import SessionRecorder, read_session, session_camera_folder
+
+# Camera support needs OpenCV; without it the visualizer still runs.
+try:
+    import camera_capture
+    from camera_panel import CameraDialog, CameraWindow
+except ImportError:
+    camera_capture = None
 
 # Zones whose colour the operator can change, with their labels
 ZONE_ROLES = [('alarm_1', "FCWS L1 band"), ('alarm_2', "FCWS L2 band"),
@@ -1681,6 +1688,16 @@ class RadarVisualizerMainWindow(QMainWindow):
         self.recorder = SessionRecorder(record_dir)
         self.playback = None
 
+        # USB camera recorded beside the radar (CAMERA button)
+        try:
+            self.camera_cfg = json.loads(self.settings.value("camera", "{}") or "{}")
+        except (TypeError, ValueError):
+            self.camera_cfg = {}
+        self.camera_worker = None
+        self.camera_window = None
+        self.camera_replay = None      # [(t, jpg path)] when replaying a session
+        self.camera_replay_mount = None
+
         self._frame_times = deque(maxlen=40)
         self._frames_seen = 0
         self._frames_without_alarm = 0
@@ -1703,6 +1720,10 @@ class RadarVisualizerMainWindow(QMainWindow):
             self.socket_thread.data_received.connect(self.update_with_json)
             self.socket_thread.connection_changed.connect(self.set_connected)
             self.socket_thread.start()
+            # Camera set up in an earlier run: start it again
+            if (camera_capture is not None and camera_capture.cv2 is not None
+                    and self.camera_cfg.get("enabled") and self.camera_cfg.get("index") is not None):
+                QTimer.singleShot(500, self._start_camera)
 
         self.status_timer = QTimer()
         self.status_timer.timeout.connect(self.refresh_status)
@@ -1806,23 +1827,130 @@ class RadarVisualizerMainWindow(QMainWindow):
 
     # ── Recording and replay ───────────────────────────────────────────────
 
+    # ── Camera ─────────────────────────────────────────────────────────────
+
+    def camera_mount(self):
+        if self.camera_replay_mount is not None:
+            return self.camera_replay_mount
+        if camera_capture is None or not self.camera_cfg.get("mount"):
+            return None
+        return camera_capture.CameraMount.from_dict(self.camera_cfg["mount"])
+
+    def open_camera(self):
+        """CAMERA: pick the camera and its position, then show it."""
+        if camera_capture is None or camera_capture.cv2 is None:
+            QMessageBox.warning(self, "Camera", "Camera support needs OpenCV (opencv-python-headless).")
+            return
+        if self.playback is not None:
+            if self.camera_replay:
+                self._show_camera_window()
+            else:
+                QMessageBox.information(self, "Camera", "This recording has no camera frames.")
+            return
+        cameras = camera_capture.list_cameras()
+        dialog = CameraDialog(self.camera_cfg, self, cameras=cameras)
+        if not cameras:
+            dialog.preview_label.setText("No camera found. Plug in the USB camera and press Find cameras.")
+        if dialog.exec_() != QDialog.Accepted:
+            return
+        self.camera_cfg = dialog.result_config()
+        self.settings.setValue("camera", json.dumps(self.camera_cfg))
+        self._start_camera()
+
+    def _start_camera(self):
+        if self.camera_worker is not None:
+            self.camera_worker.stop()
+            self.camera_worker = None
+        if not self.camera_cfg.get("enabled") or self.camera_cfg.get("index") is None:
+            self.camera_button.setText("CAMERA")
+            return
+        self.camera_worker = camera_capture.CameraWorker(int(self.camera_cfg["index"]))
+        self.camera_worker.start()
+        self.camera_button.setText("CAM ON")
+        self._show_camera_window()
+
+    def _camera_source(self):
+        if self.camera_replay is not None and self.playback is not None:
+            elapsed = time.monotonic() - self.playback['started']
+            hit = camera_capture.nearest(self.camera_replay, elapsed)
+            if hit is None:
+                return None, "no camera frames"
+            import cv2
+            return cv2.imread(hit[1]), "replay  t=%.1f s  %s" % (elapsed, hit[1])
+        worker = self.camera_worker
+        if worker is None:
+            return None, "camera off"
+        frame, _ = worker.latest()
+        text = "camera %s" % worker.index
+        if worker.error:
+            text += "  -  " + worker.error
+        if worker.recording:
+            text += "  -  REC %d frames" % worker.frames_recorded
+        return frame, text
+
+    def _show_camera_window(self):
+        if self.camera_window is None:
+            self.camera_window = CameraWindow(lambda: self.scene, self.camera_mount,
+                                              self._camera_source)
+        self.camera_window.show()
+        self.camera_window.raise_()
+
+    def _camera_for_recording(self):
+        """Ask once, when the first recording starts and a camera is plugged
+        in, whether to record it; returns True if the camera will record."""
+        if camera_capture is None or camera_capture.cv2 is None:
+            return False
+        if not self.camera_cfg.get("asked") and self.camera_worker is None:
+            cameras = camera_capture.list_cameras()
+            if cameras:
+                answer = QMessageBox.question(
+                    self, "Camera",
+                    "%d camera(s) found. Record the camera together with the radar?\n"
+                    "You will be asked where the camera is mounted." % len(cameras))
+                self.camera_cfg["asked"] = True
+                self.settings.setValue("camera", json.dumps(self.camera_cfg))
+                if answer == QMessageBox.Yes:
+                    self.open_camera()
+        return (self.camera_worker is not None and self.camera_worker.running
+                and bool(self.camera_cfg.get("enabled")))
+
     def toggle_record(self, on):
         if on:
-            path = self.recorder.start(settings=self.config.as_dict())
+            camera = None
+            if self._camera_for_recording():
+                camera = {"index": self.camera_worker.index,
+                          "mount": self.camera_cfg.get("mount", {}),
+                          "record_fps": self.camera_worker.record_fps}
+            path = self.recorder.start(settings=self.config.as_dict(), camera=camera)
+            if camera:
+                self.camera_worker.start_recording(self.recorder.camera_folder(), self.recorder.t0)
             self.record_button.setText("● REC 0")
-            self.record_button.setToolTip(f"Recording to {path}; click to stop")
+            self.record_button.setToolTip(f"Recording to {path}"
+                                          + (" with camera" if camera else "") + "; click to stop")
         else:
+            cam_frames = None
+            if self.camera_worker is not None and self.camera_worker.recording:
+                self.camera_worker.stop_recording()
+                cam_frames = self.camera_worker.frames_recorded
             path = self.recorder.stop()
             self.record_button.setText("RECORD")
             if path:
+                cam = f", {cam_frames} camera frames" if cam_frames is not None else ""
                 self.record_button.setToolTip(
-                    f"Last recording: {path} ({self.recorder.frames} frames).\n"
-                    f"Replay: Orion_Radar_Visualizer_v1.4.py --play \"{path}\"")
+                    f"Last recording: {path} ({self.recorder.frames} frames{cam}).\n"
+                    f"Replay: ORDLAV.exe --play \"{path}\"\n"
+                    f"Review with camera: tools/session_review.py \"{path}\"")
 
     def start_playback(self, path):
         """Replay a recording at the pace it was recorded."""
-        _, frames = read_session(path)
+        header, frames = read_session(path)
         self.playback = {'frames': frames, 'index': 0, 'started': time.monotonic()}
+        folder = session_camera_folder(path, header) if camera_capture is not None else None
+        if folder:
+            self.camera_replay = camera_capture.read_camera_index(folder)
+            self.camera_replay_mount = camera_capture.CameraMount.from_dict(
+                (header.get("camera") or {}).get("mount"))
+            QTimer.singleShot(200, self._show_camera_window)
         self.connection_label.setText("REPLAY")
         self.connection_label.setProperty("state", "on")
         self._restyle(self.connection_label)
@@ -1983,6 +2111,15 @@ class RadarVisualizerMainWindow(QMainWindow):
         self.record_button.setToolTip("Record every frame shown, for replay with --play")
         self.record_button.toggled.connect(self.toggle_record)
         layout.addWidget(self.record_button)
+
+        self.camera_button = QPushButton("CAMERA")
+        self.camera_button.setObjectName("themeToggle")
+        self.camera_button.setCursor(Qt.PointingHandCursor)
+        self.camera_button.setFixedSize(84, 26)
+        self.camera_button.setToolTip("Find the USB camera, set where it sits relative to the "
+                                      "radar, show it with the radar overlay and record it with RECORD")
+        self.camera_button.clicked.connect(self.open_camera)
+        layout.addWidget(self.camera_button)
 
         self.settings_button = QPushButton("SETTINGS")
         self.settings_button.setObjectName("themeToggle")
@@ -2395,6 +2532,10 @@ class RadarVisualizerMainWindow(QMainWindow):
             self.status_timer.stop()
         # Never leave CCVS running after the window that controls it is gone
         self.ccvs.stop()
+        if self.camera_worker is not None:
+            self.camera_worker.stop()
+        if self.camera_window is not None:
+            self.camera_window.close()
         self.recorder.stop()
         event.accept()
 

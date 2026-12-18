@@ -135,8 +135,51 @@ Check the bus quickly without the UI:
   `QT_QPA_PLATFORM=offscreen` instead.
 - Run the tests before every push:
   `.\.venv\Scripts\python.exe -m pytest tests -q` (67 pass as of 197004c).
-- The Windows exe is built with `pyinstaller packaging/ORDLAV.spec`. It wraps
-  the **old** processor and visualizer pair, not the Orion bridge.
+- The Windows exe is built with `pyinstaller packaging/ORDLAV.spec`.
+  - It runs the **Orion bridge** and the visualizer by default. Use
+    `--firmware legacy` for the old processor.
+  - It always opens its window. The CAN state is shown in the title bar
+    ("Kvaser not found - retrying", "no radar frames", "receiving").
+  - It logs to `ORDLAV.log` beside the exe.
+  - The GitHub workflow checks the exe still runs 20 s after launch with no
+    Kvaser driver. Before that, a failed CAN start made the exe exit silently.
+  - Close `orion_bridge.py` before starting the exe: both want port 5001. If
+    the port is taken, the exe shows the data already being served.
+
+## Camera in the visualizer / exe (CAMERA button)
+
+- **CAMERA** finds the USB cameras (OpenCV, DirectShow; index 0 is usually
+  the laptop's built-in camera). It shows a preview with 10° bearing lines,
+  and the OK button stays disabled until you choose the camera position:
+  - above the radar
+  - below the radar
+  - beside the radar
+  - radar on the bonnet or bumper, camera in the cabin
+  - on a tripod behind the radar
+  - custom
+
+  Then enter the measured offsets (forward / lateral / height, yaw, pitch,
+  HFOV, target height). They are saved in the QSettings key `camera`.
+- The live **camera window** shows the stitched objects, with ID, range,
+  angle and speed, plus points and a top-down inset.
+- The first time you press **RECORD** with a camera plugged in, the app asks
+  whether to record it too. Camera frames (10 fps JPEGs plus `frames.csv`)
+  go to `session_*_cam/`, on the same clock as the radar frames in
+  `session_*.jsonl`. The header stores the mount.
+- The exe saves recordings to `Documents\ORDLAV\recordings`.
+- To analyse later:
+  - `ORDLAV.exe --play SESSION.jsonl` replays the radar and the camera
+    together
+  - `ORDLAV.exe --review SESSION.jsonl --video --truth "wall:3.7"` (or
+    `tools/session_review.py`) writes `SESSION_review/`, containing overlay
+    JPEGs, `review.mp4` and `objects.csv` (ID, radar IDs, range, angle,
+    speed, coasting), and prints a summary per ID
+  - `--yaw`, `--hfov` and the other mount options correct the mount
+- Every 10 s, `ORDLAV.log` gets a line: `scene: frames N, objects M,
+  stitching on (re-links R, merged X), camera ...`.
+- As of 2026-12-18 there's **no physical camera on this PC**. Capture and
+  recording were tested with a stand-in camera and real old bench photos.
+  Not tested yet with a real USB camera.
 
 ## Bench capture with the camera (mandatory for every test)
 

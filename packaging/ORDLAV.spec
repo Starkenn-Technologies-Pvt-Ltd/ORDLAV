@@ -33,7 +33,8 @@ can_backends = [
 
 a = Analysis(
     ['../ordlav_app.py'],
-    pathex=[project_root],
+    # tools/ holds orion_bridge and orion_monitor (the Orion CAN decoder).
+    pathex=[project_root, os.path.join(project_root, 'tools')],
     binaries=[],
     datas=[],
     hiddenimports=can_backends + [
@@ -45,6 +46,15 @@ a = Analysis(
         'scene_model',
         'session_recorder',
         'object_tracker',
+        'stitcher',
+        'camera_capture',
+        'camera_overlay',
+        'camera_panel',
+        'session_review',
+        'cv2',
+        'numpy',
+        'orion_bridge',
+        'orion_monitor',
     ],
     hookspath=[],
     hooksconfig={},

@@ -50,6 +50,19 @@ jobs:
           Write-Host "ORDLAV.exe built: $([math]::Round($size/1MB,1)) MB"
           if ($size -lt 5MB) { throw "ORDLAV.exe looks truncated" }
 
+      - name: Check the executable starts without Kvaser hardware or driver
+        # The runner has no Kvaser driver, like most laptops. The exe must
+        # open its window and keep running, not exit silently.
+        shell: pwsh
+        run: |
+          $p = Start-Process dist/ORDLAV.exe -PassThru -WorkingDirectory dist
+          Start-Sleep 20
+          $p.Refresh()
+          if (Test-Path dist/ORDLAV.log) { Get-Content dist/ORDLAV.log }
+          if ($p.HasExited) { throw "ORDLAV.exe exited at startup with code $($p.ExitCode)" }
+          Stop-Process -Id $p.Id -Force
+          Write-Host "ORDLAV.exe still running after 20 s"
+
       - uses: actions/upload-artifact@v4
         with:
           name: ORDLAV-windows
